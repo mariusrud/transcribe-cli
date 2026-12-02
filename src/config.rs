@@ -19,6 +19,8 @@ pub fn config_dir() -> PathBuf {
 pub struct Config {
     /// Where `s` saves transcripts.
     pub save_dir: PathBuf,
+    /// Where finished recordings go, and the folder listed beside Voice Memos.
+    pub recordings_dir: PathBuf,
     /// Seconds of work per second of audio, learned from past runs.
     pub asr_rtf: f64,
     pub diar_rtf: f64,
@@ -31,6 +33,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             save_dir: home().join("Downloads"),
+            recordings_dir: home().join("Library/Mobile Documents/com~apple~CloudDocs/Recordings"),
             asr_rtf: 0.02,
             diar_rtf: 0.03,
             asr_overhead: 4.0,

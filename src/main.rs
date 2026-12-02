@@ -6,6 +6,7 @@ mod config;
 mod memos;
 mod paths;
 mod pipeline;
+mod recorder;
 mod ui;
 
 use std::io::{IsTerminal, stdout};
@@ -34,6 +35,10 @@ fn leave_modes() {
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some(recorder::GUARD) {
+        recorder::guard(&args[1..]);
+        return Ok(());
+    }
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!("{HELP}");
         return Ok(());
@@ -57,7 +62,7 @@ fn main() -> Result<()> {
         while !app.quit {
             app.tick();
             terminal.draw(|f| ui::draw(f, &mut app))?;
-            let wait = if matches!(app.screen, Screen::Working { .. }) { 50 } else { 250 };
+            let wait = if matches!(app.screen, Screen::Working { .. } | Screen::Recording(_)) { 50 } else { 250 };
             if event::poll(Duration::from_millis(wait))? {
                 match event::read()? {
                     Event::Key(k) if k.kind == KeyEventKind::Press => app.key(k),

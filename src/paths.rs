@@ -37,9 +37,17 @@ pub fn resolve(raw: &str) -> PathBuf {
     PathBuf::from(out)
 }
 
-/// `~/…` for display.
+/// `~/…` for display, and iCloud Drive by its own name.
 pub fn tilde(p: &Path) -> String {
     let h = home();
+    if let Ok(rest) = p.strip_prefix(h.join("Library/Mobile Documents/com~apple~CloudDocs")) {
+        let rest = rest.display().to_string();
+        return if rest.is_empty() {
+            "iCloud Drive".into()
+        } else {
+            format!("iCloud Drive › {}", rest.replace('/', " › "))
+        };
+    }
     match p.strip_prefix(&h) {
         Ok(rest) if !h.as_os_str().is_empty() => format!("~/{}", rest.display()),
         _ => p.display().to_string(),
@@ -49,19 +57,25 @@ pub fn tilde(p: &Path) -> String {
 /// The lowest free `Transcript-NNNN` in `dir`: 0001 and up, filling gaps, whatever the extension
 /// or letter case of the files already there.
 pub fn next_name(dir: &Path) -> String {
-    let taken: HashSet<u32> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
+    next_numbered(&[dir], "Transcript")
+}
+
+/// The lowest free `<prefix>-NNNN` across `dirs`, counting iCloud placeholders
+/// (`.<name>.icloud`) and unfinished recordings.
+pub fn next_numbered(dirs: &[&Path], prefix: &str) -> String {
+    let want = format!("{}-", prefix.to_lowercase());
+    let taken: HashSet<u32> = dirs
+        .iter()
+        .flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten())
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().to_lowercase();
-            let stem = name.split('.').next()?.to_string();
-            let num = stem.strip_prefix("transcript-")?;
+            let stem = name.trim_start_matches('.').split('.').next()?.to_string();
+            let num = stem.strip_prefix(want.as_str())?;
             (!num.is_empty() && num.chars().all(|c| c.is_ascii_digit())).then(|| num.parse().ok()).flatten()
         })
         .collect();
     let n = (1..).find(|n| !taken.contains(n)).unwrap_or(1);
-    format!("Transcript-{n:04}")
+    format!("{prefix}-{n:04}")
 }
 
 /// The file a typed name saves to: `.md` unless the name already has an extension.
@@ -95,6 +109,14 @@ mod tests {
         assert_eq!(next_name(d.path()), "Transcript-0004");
         std::fs::write(d.path().join("Transcript-0004.md"), "").unwrap();
         assert_eq!(next_name(d.path()), "Transcript-0006");
+    }
+
+    #[test]
+    fn recording_numbers_count_icloud_placeholders() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("Recording-0001.m4a"), "").unwrap();
+        std::fs::write(d.path().join(".Recording-0002.m4a.icloud"), "").unwrap();
+        assert_eq!(next_numbered(&[d.path()], "Recording"), "Recording-0003");
     }
 
     #[test]

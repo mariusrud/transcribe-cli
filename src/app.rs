@@ -1,14 +1,15 @@
 //! What is on screen and what each key does there.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::TryRecvError;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::config::Config;
-use crate::memos::{self, Memos};
+use crate::memos::{self, Listing};
 use crate::paths;
 use crate::pipeline::{self, Job, Transcript};
+use crate::recorder::{self, Recording};
 
 /// A one-line text field. A prefilled value is `fresh`: shown selected, and the first key typed
 /// replaces it (Enter keeps it).
@@ -67,11 +68,24 @@ pub enum Screen {
     Input,
     Working { job: Job, file: PathBuf, title: Option<String> },
     Doc { t: Transcript, scroll: usize },
+    Recording(Recording),
 }
 
 pub enum Overlay {
-    Save { name: Field, error: Option<String> },
-    Settings { editing: Option<Field>, error: Option<String> },
+    Save {
+        name: Field,
+        error: Option<String>,
+    },
+    /// `sel` is the row: 0 the transcripts folder, 1 the recordings folder.
+    Settings {
+        sel: usize,
+        editing: Option<Field>,
+        error: Option<String>,
+    },
+    NewRecording {
+        name: Field,
+        error: Option<String>,
+    },
 }
 
 pub struct App {
@@ -80,7 +94,7 @@ pub struct App {
     pub overlay: Option<Overlay>,
     pub input: Field,
     pub source: Source,
-    pub memos: Memos,
+    pub memos: Listing,
     pub memo_sel: usize,
     /// The app to grant Full Disk Access to, and its location, when it could be found.
     pub host: Option<(String, PathBuf)>,
@@ -94,24 +108,40 @@ pub struct App {
 
 impl App {
     pub fn new(cfg: Config) -> App {
-        App {
+        // A recording nothing could save (the watchdog did not run either) is saved now.
+        let mut message = None;
+        let mut saved = None;
+        for p in recorder::pending() {
+            match recorder::finish(&p.stream, &p.title, &cfg.recordings_dir) {
+                Ok(path) => {
+                    message = Some((format!("saved unfinished recording {}", p.title), false));
+                    saved = Some(path);
+                }
+                Err(e) => message = Some((format!("could not save unfinished recording {}: {e}", p.title), true)),
+            }
+        }
+        let mut app = App {
+            memos: memos::load(MEMO_LIMIT, &cfg.recordings_dir),
             cfg,
             screen: Screen::Input,
             overlay: None,
             input: Field::default(),
             source: Source::Memos,
-            memos: memos::load(MEMO_LIMIT),
             memo_sel: 0,
             host: memos::host_app(),
-            message: None,
+            message,
             quit: false,
             max_scroll: 0,
             page: 10,
+        };
+        if let Some(path) = saved {
+            app.reload(Some(&path));
         }
+        app
     }
 
     pub fn start(&mut self, file: PathBuf, title: Option<String>) {
-        if !file.is_file() {
+        if !file.is_file() && pipeline::placeholder(&file).is_none() {
             self.message = Some((format!("no file at {}", paths::tilde(&file)), true));
             return;
         }
@@ -119,23 +149,60 @@ impl App {
         self.screen = Screen::Working { job: pipeline::start(file.clone(), self.cfg.clone()), file, title };
     }
 
-    /// Back to the start screen, with the Voice Memos list read afresh.
+    /// Back to the start screen, with the recordings list read afresh.
     fn new_file(&mut self) {
         self.input = Field::default();
-        self.memos = memos::load(MEMO_LIMIT);
-        self.memo_sel = 0;
+        self.reload(None);
         self.screen = Screen::Input;
     }
 
+    /// Reads the recordings list again, selecting `select` when it is there.
+    fn reload(&mut self, select: Option<&Path>) {
+        self.memos = memos::load(MEMO_LIMIT, &self.cfg.recordings_dir);
+        self.memo_sel = select.and_then(|p| self.memos.items.iter().position(|m| m.path == p)).unwrap_or(0);
+    }
+
     fn memo_count(&self) -> usize {
-        match &self.memos {
-            Memos::Loaded(m) => m.len(),
-            _ => 0,
+        self.memos.items.len()
+    }
+
+    fn new_recording(&mut self) {
+        let dirs = [self.cfg.recordings_dir.as_path(), &recorder::state_dir()];
+        let name = Field::prefilled(paths::next_numbered(&dirs, "Recording"));
+        self.overlay = Some(Overlay::NewRecording { name, error: None });
+    }
+
+    /// Stops the recording, saves it into the recordings folder and selects it in the list.
+    fn stop_recording(&mut self) {
+        let Screen::Recording(rec) = std::mem::replace(&mut self.screen, Screen::Input) else { return };
+        let title = rec.title.clone();
+        match rec.stop(&self.cfg.recordings_dir) {
+            Ok(path) => {
+                self.source = Source::Memos;
+                self.reload(Some(&path));
+                self.message = Some((format!("saved {title} to {}", paths::tilde(&self.cfg.recordings_dir)), false));
+            }
+            Err(e) => {
+                self.message = Some((format!("{e}; it is kept and offered again at the next start"), true));
+            }
         }
     }
 
     /// Picks up a finished job and learns its speed for the next estimate.
     pub fn tick(&mut self) {
+        if let Screen::Recording(rec) = &mut self.screen {
+            if let Some(err) = rec.failed() {
+                // Nothing worth keeping when the microphone never opened.
+                if rec.bytes() < 4096 {
+                    let _ = std::fs::remove_file(&rec.stream);
+                    let _ = std::fs::remove_file(rec.stream.with_extension("json"));
+                }
+                self.message = Some((err, true));
+                self.screen = Screen::Input;
+                self.reload(None);
+            }
+            return;
+        }
         let Screen::Working { job, title, .. } = &self.screen else { return };
         let title = title.clone();
         let res = match job.result.try_recv() {
@@ -166,7 +233,7 @@ impl App {
 
     pub fn paste(&mut self, s: &str) {
         match &mut self.overlay {
-            Some(Overlay::Save { name, .. }) => name.paste(s),
+            Some(Overlay::Save { name, .. }) | Some(Overlay::NewRecording { name, .. }) => name.paste(s),
             Some(Overlay::Settings { editing: Some(f), .. }) => {
                 let p = paths::resolve(s);
                 f.paste(&if p.is_dir() { p.display().to_string() } else { s.to_string() });
@@ -191,6 +258,8 @@ impl App {
             if let Screen::Working { job, .. } = &self.screen {
                 job.cancel();
             }
+            // Quitting mid-recording saves it; it is never thrown away.
+            self.stop_recording();
             self.quit = true;
             return;
         }
@@ -209,15 +278,11 @@ impl App {
                     KeyCode::Up | KeyCode::Char('k') => self.memo_sel = self.memo_sel.saturating_sub(1),
                     KeyCode::Home | KeyCode::Char('g') => self.memo_sel = 0,
                     KeyCode::End | KeyCode::Char('G') => self.memo_sel = n.saturating_sub(1),
-                    KeyCode::Char('r') => {
-                        self.memos = memos::load(MEMO_LIMIT);
-                        self.memo_sel = 0;
-                    }
+                    KeyCode::Char('r') => self.reload(None),
+                    KeyCode::Char('n') => self.new_recording(),
                     KeyCode::Char(',') => self.open_settings(),
                     KeyCode::Enter => {
-                        if let Memos::Loaded(m) = &self.memos
-                            && let Some(memo) = m.get(self.memo_sel)
-                        {
+                        if let Some(memo) = self.memos.items.get(self.memo_sel) {
                             let (path, title) = (memo.path.clone(), memo.title.clone());
                             self.start(path, Some(title));
                         }
@@ -238,6 +303,11 @@ impl App {
             Screen::Working { job, .. } => {
                 if matches!(k.code, KeyCode::Esc | KeyCode::Char('q')) {
                     job.cancel();
+                }
+            }
+            Screen::Recording(_) => {
+                if matches!(k.code, KeyCode::Enter | KeyCode::Esc | KeyCode::Char('s') | KeyCode::Char('q')) {
+                    self.stop_recording();
                 }
             }
             Screen::Doc { scroll, .. } => {
@@ -266,7 +336,7 @@ impl App {
     }
 
     fn open_settings(&mut self) {
-        self.overlay = Some(Overlay::Settings { editing: None, error: None });
+        self.overlay = Some(Overlay::Settings { sel: 0, editing: None, error: None });
     }
 
     fn overlay_key(&mut self, k: KeyEvent) {
@@ -293,10 +363,13 @@ impl App {
                     }
                 }
             },
-            Some(Overlay::Settings { editing, error }) => match (editing.as_mut(), k.code) {
+            Some(Overlay::Settings { sel, editing, error }) => match (editing.as_mut(), k.code) {
                 (None, KeyCode::Esc | KeyCode::Char(',') | KeyCode::Char('q')) => self.overlay = None,
+                (None, KeyCode::Up | KeyCode::Char('k')) => *sel = 0,
+                (None, KeyCode::Down | KeyCode::Char('j')) => *sel = 1,
                 (None, KeyCode::Enter) => {
-                    *editing = Some(Field::prefilled(self.cfg.save_dir.display().to_string()));
+                    let dir = if *sel == 0 { &self.cfg.save_dir } else { &self.cfg.recordings_dir };
+                    *editing = Some(Field::prefilled(dir.display().to_string()));
                     *error = None;
                 }
                 (None, _) => {}
@@ -306,19 +379,52 @@ impl App {
                 }
                 (Some(f), KeyCode::Enter) => {
                     let dir = paths::resolve(&f.text);
-                    if dir.is_dir() {
-                        self.cfg.save_dir = dir;
+                    // The recordings folder may not exist yet: it is made on first save.
+                    let ok = dir.is_dir() || (*sel == 1 && dir.parent().is_some_and(Path::is_dir));
+                    if ok {
+                        if *sel == 0 {
+                            self.cfg.save_dir = dir;
+                        } else {
+                            self.cfg.recordings_dir = dir;
+                        }
                         *editing = None;
                         *error = match self.cfg.save() {
                             Ok(()) => None,
                             Err(e) => Some(format!("could not save settings: {e}")),
                         };
+                        if *sel == 1 {
+                            self.memos = memos::load(MEMO_LIMIT, &self.cfg.recordings_dir);
+                            self.memo_sel = 0;
+                        }
                     } else {
                         *error = Some(format!("no folder at {}", paths::tilde(&dir)));
                     }
                 }
                 (Some(f), _) => {
                     if f.edit(&k) {
+                        *error = None;
+                    }
+                }
+            },
+            Some(Overlay::NewRecording { name, error }) => match k.code {
+                KeyCode::Esc => self.overlay = None,
+                KeyCode::Enter => {
+                    let title = name.text.trim().to_string();
+                    if title.is_empty() || title.contains('/') || title.starts_with('.') {
+                        *error = Some("type a name".into());
+                        return;
+                    }
+                    match Recording::start(&title, &self.cfg.recordings_dir) {
+                        Ok(rec) => {
+                            self.overlay = None;
+                            self.message = None;
+                            self.screen = Screen::Recording(rec);
+                        }
+                        Err(e) => *error = Some(e.to_string()),
+                    }
+                }
+                _ => {
+                    if name.edit(&k) {
                         *error = None;
                     }
                 }

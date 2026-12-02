@@ -1,4 +1,5 @@
-//! Recent Apple Voice Memos recordings, newest first.
+//! The recordings list: recent Apple Voice Memos and the recordings folder (iCloud Drive ›
+//! Recordings by default, where this app's own recordings go), merged newest first.
 //!
 //! Voice Memos keeps its recordings and their titles in a group container that macOS guards
 //! (TCC): a terminal can read it only with Full Disk Access, which the author grants in System
@@ -17,7 +18,16 @@ use crate::config::home;
 /// Seconds between the Unix epoch and Core Data's (2001-01-01).
 const CORE_DATA_EPOCH: f64 = 978_307_200.0;
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Origin {
+    VoiceMemos,
+    Folder,
+}
+
 pub struct Memo {
+    pub origin: Origin,
+    /// Only a placeholder is on the Mac; the file downloads from iCloud when chosen.
+    pub in_cloud: bool,
     pub title: String,
     /// Unix seconds.
     pub date: Option<i64>,
@@ -27,27 +37,40 @@ pub struct Memo {
     pub size: u64,
 }
 
-pub enum Memos {
-    Loaded(Vec<Memo>),
+pub enum VoiceMemos {
+    Shown,
     /// macOS refused: the terminal lacks Full Disk Access.
     Blocked,
     /// No Voice Memos library on this Mac.
     Missing,
 }
 
-/// The recordings folder; `TRANSCRIBE_VOICE_MEMOS_DIR` overrides it (tests).
+pub struct Listing {
+    pub items: Vec<Memo>,
+    pub voice_memos: VoiceMemos,
+}
+
+/// The Voice Memos recordings folder; `TRANSCRIBE_VOICE_MEMOS_DIR` overrides it (tests).
 pub fn dir() -> PathBuf {
     std::env::var_os("TRANSCRIBE_VOICE_MEMOS_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join("Library/Group Containers/group.com.apple.VoiceMemos.shared/Recordings"))
 }
 
-pub fn load(limit: usize) -> Memos {
+pub fn load(limit: usize, folder: &Path) -> Listing {
+    let (mut items, voice_memos) = voice_memos(limit);
+    items.extend(folder_recordings(folder));
+    items.sort_by_key(|m| std::cmp::Reverse(m.date));
+    items.truncate(limit);
+    Listing { items, voice_memos }
+}
+
+fn voice_memos(limit: usize) -> (Vec<Memo>, VoiceMemos) {
     let dir = dir();
     let entries = match std::fs::read_dir(&dir) {
         Ok(e) => e,
-        Err(e) if e.kind() == ErrorKind::PermissionDenied => return Memos::Blocked,
-        Err(_) => return Memos::Missing,
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => return (vec![], VoiceMemos::Blocked),
+        Err(_) => return (vec![], VoiceMemos::Missing),
     };
     let files: Vec<PathBuf> = entries
         .flatten()
@@ -56,7 +79,66 @@ pub fn load(limit: usize) -> Memos {
         .collect();
     let mut memos = from_db(&dir, limit).unwrap_or_else(|| from_files(files));
     memos.truncate(limit);
-    Memos::Loaded(memos)
+    (memos, VoiceMemos::Shown)
+}
+
+/// Audio files in the recordings folder, including ones iCloud has evicted to placeholders.
+fn folder_recordings(folder: &Path) -> Vec<Memo> {
+    const AUDIO: [&str; 6] = ["m4a", "mp3", "wav", "aac", "flac", "ogg"];
+    std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            // `.Name.m4a.icloud` stands for `Name.m4a` while it lives only in iCloud.
+            let (real, in_cloud) = match name.strip_prefix('.').and_then(|n| n.strip_suffix(".icloud")) {
+                Some(real) => (folder.join(real), true),
+                None if name.starts_with('.') => return None,
+                None => (e.path(), false),
+            };
+            let ext = real.extension()?.to_string_lossy().to_lowercase();
+            if !AUDIO.contains(&ext.as_str()) {
+                return None;
+            }
+            let meta = e.metadata().ok()?;
+            let date = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs() as i64);
+            Some(Memo {
+                origin: Origin::Folder,
+                in_cloud,
+                title: real.file_stem()?.to_string_lossy().to_string(),
+                date,
+                duration: if in_cloud { None } else { mp4_duration(&real) },
+                size: if in_cloud { 0 } else { meta.len() },
+                path: real,
+            })
+        })
+        .collect()
+}
+
+/// Length of an MP4/M4A from its `mvhd` box, without running ffprobe for every row. The box is
+/// near the start of a fast-start file and near the end otherwise.
+pub fn mp4_duration(path: &Path) -> Option<f64> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let window = 1 << 20;
+    for start in [0, len.saturating_sub(window)] {
+        let mut buf = Vec::new();
+        f.seek(SeekFrom::Start(start)).ok()?;
+        (&mut f).take(window).read_to_end(&mut buf).ok()?;
+        if let Some(i) = buf.windows(4).position(|w| w == b"mvhd") {
+            let b = &buf[i + 4..];
+            let u32_at = |o: usize| b.get(o..o + 4).map(|x| u32::from_be_bytes(x.try_into().unwrap()) as f64);
+            let u64_at = |o: usize| b.get(o..o + 8).map(|x| u64::from_be_bytes(x.try_into().unwrap()) as f64);
+            let (scale, dur) = match b.first()? {
+                1 => (u32_at(20)?, u64_at(24)?),
+                _ => (u32_at(12)?, u32_at(16)?),
+            };
+            return (scale > 0.0).then_some(dur / scale);
+        }
+    }
+    None
 }
 
 fn sqlite(db: &Path, sql: &str) -> Option<Vec<Value>> {
@@ -114,6 +196,8 @@ fn from_db(dir: &Path, limit: usize) -> Option<Vec<Memo>> {
                     .map(str::to_string)
                     .unwrap_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy().to_string());
                 Some(Memo {
+                    origin: Origin::VoiceMemos,
+                    in_cloud: false,
                     title,
                     date: r["date"].as_f64().map(|d| (d + CORE_DATA_EPOCH) as i64),
                     duration: r["duration"].as_f64(),
@@ -135,6 +219,8 @@ fn from_files(files: Vec<PathBuf>) -> Vec<Memo> {
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_secs() as i64);
             Memo {
+                origin: Origin::VoiceMemos,
+                in_cloud: false,
                 title: p.file_stem().unwrap_or_default().to_string_lossy().to_string(),
                 date,
                 duration: None,
@@ -233,6 +319,39 @@ mod tests {
         assert_eq!(memos[1].date, Some(100 + 978_307_200));
         assert_eq!(memos[1].duration, Some(60.0));
         assert_eq!(memos[1].size, 1);
+    }
+
+    #[test]
+    fn folder_lists_local_and_icloud_recordings_with_lengths() {
+        let d = tempfile::tempdir().unwrap();
+        let ok = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=r=16000:d=3",
+                "-c:a",
+                "aac",
+                "-movflags",
+                "+faststart",
+            ])
+            .arg(d.path().join("Kitchen.m4a"))
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        std::fs::write(d.path().join(".Old meeting.m4a.icloud"), "placeholder").unwrap();
+        std::fs::write(d.path().join("notes.txt"), "").unwrap();
+        let mut got = folder_recordings(d.path());
+        got.sort_by(|a, b| a.title.cmp(&b.title));
+        assert_eq!(got.len(), 2);
+        assert_eq!((got[0].title.as_str(), got[0].in_cloud), ("Kitchen", false));
+        assert!((got[0].duration.unwrap() - 3.0).abs() < 0.1);
+        assert_eq!((got[1].title.as_str(), got[1].in_cloud), ("Old meeting", true));
+        assert_eq!(got[1].path, d.path().join("Old meeting.m4a"));
     }
 
     #[test]

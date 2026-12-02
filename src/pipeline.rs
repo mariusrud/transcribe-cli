@@ -76,7 +76,7 @@ impl Job {
 }
 
 /// A tool from PATH, else the usual install places (a GUI-less launch can have a thin PATH).
-fn tool(name: &str) -> PathBuf {
+pub fn tool(name: &str) -> PathBuf {
     let mut dirs: Vec<PathBuf> =
         std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
     dirs.extend([home().join(".local/bin"), "/opt/homebrew/bin".into(), "/usr/local/bin".into()]);
@@ -122,6 +122,32 @@ fn run(mut cmd: Command, log: &Path, cancel: &AtomicBool) -> Result<()> {
     }
 }
 
+/// iCloud keeps an evicted file as a hidden `.<name>.icloud` placeholder; ask for it back and
+/// wait until the real file is there.
+pub fn placeholder(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_string_lossy();
+    let p = path.with_file_name(format!(".{name}.icloud"));
+    p.exists().then_some(p)
+}
+
+fn download(input: &Path, cancel: &AtomicBool) -> Result<()> {
+    if input.is_file() || placeholder(input).is_none() {
+        return Ok(());
+    }
+    let _ = Command::new("/usr/bin/brctl").arg("download").arg(input).output();
+    let deadline = Instant::now() + Duration::from_secs(1800);
+    while !input.is_file() {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("cancelled");
+        }
+        if Instant::now() > deadline {
+            bail!("iCloud did not download {} in time", input.display());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    Ok(())
+}
+
 fn duration_of(input: &Path) -> Result<f64> {
     let out = Command::new(tool("ffprobe"))
         .args(["-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1"])
@@ -155,6 +181,7 @@ fn work(
     cancel: &Arc<AtomicBool>,
 ) -> Result<Transcript> {
     std::fs::create_dir_all(tmp)?;
+    download(input, cancel)?;
     let duration = duration_of(input)?;
     p.lock().unwrap().duration = duration;
     let wav = tmp.join("audio.wav");

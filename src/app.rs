@@ -91,6 +91,11 @@ pub enum Screen {
 }
 
 pub enum Overlay {
+    /// Asks before moving the transcribed recording to the Trash.
+    Delete {
+        path: PathBuf,
+        error: Option<String>,
+    },
     Save {
         name: Field,
         error: Option<String>,
@@ -340,7 +345,7 @@ impl App {
                     self.stop_recording();
                 }
             }
-            Screen::Doc { scroll, .. } => {
+            Screen::Doc { t, scroll } => {
                 let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
                 let (max, page) = (self.max_scroll, self.page.max(1));
                 match k.code {
@@ -358,6 +363,17 @@ impl App {
                     }
                     KeyCode::Char(',') => self.open_settings(),
                     KeyCode::Char('n') => self.new_file(),
+                    KeyCode::Char('x') | KeyCode::Backspace | KeyCode::Delete => {
+                        let path = t.source.clone();
+                        if path.starts_with(memos::dir()) {
+                            self.message = Some((
+                                "a Voice Memos recording: delete it in Voice Memos, which keeps its own list".into(),
+                                true,
+                            ));
+                        } else {
+                            self.overlay = Some(Overlay::Delete { path, error: None });
+                        }
+                    }
                     KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
                     _ => {}
                 }
@@ -371,6 +387,19 @@ impl App {
 
     fn overlay_key(&mut self, k: KeyEvent) {
         match self.overlay.as_mut() {
+            Some(Overlay::Delete { path, error }) => match k.code {
+                KeyCode::Enter | KeyCode::Char('y') => match paths::trash(path) {
+                    Ok(()) => {
+                        let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+                        self.overlay = None;
+                        self.new_file();
+                        self.message = Some((format!("moved {name} to the Trash"), false));
+                    }
+                    Err(e) => *error = Some(e.to_string()),
+                },
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => self.overlay = None,
+                _ => {}
+            },
             Some(Overlay::Save { name, error }) => match k.code {
                 KeyCode::Esc => self.overlay = None,
                 KeyCode::Enter => {

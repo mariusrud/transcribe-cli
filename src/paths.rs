@@ -37,6 +37,27 @@ pub fn resolve(raw: &str) -> PathBuf {
     PathBuf::from(out)
 }
 
+/// Moves a file to the Trash (`~/.Trash`), under a free name, so a deletion can be undone.
+pub fn trash(p: &Path) -> anyhow::Result<()> {
+    // `TRANSCRIBE_TRASH` stands in for the Trash in tests.
+    let bin = std::env::var_os("TRANSCRIBE_TRASH").map(PathBuf::from).unwrap_or_else(|| home().join(".Trash"));
+    let name = p.file_name().ok_or_else(|| anyhow::anyhow!("not a file"))?.to_string_lossy().to_string();
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) => (s.to_string(), format!(".{e}")),
+        None => (name.clone(), String::new()),
+    };
+    let target = std::iter::once(bin.join(&name))
+        .chain((2..).map(|n| bin.join(format!("{stem} {n}{ext}"))))
+        .find(|t| !t.exists())
+        .unwrap();
+    if std::fs::rename(p, &target).is_err() {
+        // Another volume: copy into the Trash, then remove the original.
+        std::fs::copy(p, &target).map_err(|e| anyhow::anyhow!("could not move it to the Trash: {e}"))?;
+        std::fs::remove_file(p)?;
+    }
+    Ok(())
+}
+
 /// `~/…` for display, and iCloud Drive by its own name.
 pub fn tilde(p: &Path) -> String {
     let h = home();

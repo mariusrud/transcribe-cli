@@ -107,6 +107,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_status(f, app, status);
     match &app.overlay {
         Some(Overlay::Save { name, error }) => cursor = draw_save(f, &app.cfg, name, error, main),
+        Some(Overlay::Delete { path, error }) => draw_delete(f, path, error, main),
         Some(Overlay::Settings { sel, editing, error }) => {
             cursor = draw_settings(f, &app.cfg, *sel, editing, error, main)
         }
@@ -434,7 +435,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     }
     let keys = match (&app.screen, app.overlay.is_some()) {
         (_, true) => "",
-        (Screen::Doc { .. }, _) => "↑↓/jk scroll  space page  g/G ends  s save  , settings  n new  q quit ",
+        (Screen::Doc { .. }, _) => "↑↓/jk scroll  space page  g/G ends  s save  x delete  , settings  n new  q quit ",
         _ => "",
     };
     let left_w: usize = spans.iter().map(|s| s.content.width()).sum();
@@ -444,6 +445,21 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         spans.push(Span::styled(keys, Style::new().fg(DIM)));
     }
     f.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn draw_delete(f: &mut Frame, path: &std::path::Path, error: &Option<String>, area: Rect) {
+    let r = centred(area, 64, 7);
+    f.render_widget(Clear, r);
+    let block = Block::new().borders(Borders::ALL).title(" delete recording ").border_style(Style::new().fg(ERROR));
+    let inner = block.inner(r).inner(ratatui::layout::Margin { horizontal: 1, vertical: 0 });
+    f.render_widget(block, r);
+    let [what, from, _, _, help] = Layout::vertical([Constraint::Length(1); 5]).areas(inner);
+    let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+    f.render_widget(Paragraph::new(Line::from(vec!["Move ".into(), name.bold(), " to the Trash?".into()])), what);
+    let dir = path.parent().map(tilde).unwrap_or_default();
+    f.render_widget(Paragraph::new(format!("from {dir}").fg(DIM)), from);
+    let msg = error.clone().unwrap_or_else(|| "Enter or y move to Trash · Esc keep".into());
+    f.render_widget(Paragraph::new(msg.fg(if error.is_some() { ERROR } else { DIM })), help);
 }
 
 fn draw_save(f: &mut Frame, cfg: &Config, name: &Field, error: &Option<String>, area: Rect) -> Option<Position> {

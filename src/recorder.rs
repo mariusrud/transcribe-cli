@@ -408,6 +408,21 @@ pub fn guard(args: &[String]) {
     }
 }
 
+/// Recordings in progress now, in any copy of the app: title, start (Unix seconds), stream.
+pub fn live() -> Vec<(String, i64, PathBuf)> {
+    std::fs::read_dir(state_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .filter_map(|p| {
+            let s: Sidecar = serde_json::from_str(&std::fs::read_to_string(&p).ok()?).ok()?;
+            (s.pid > 0 && alive(s.pid)).then(|| (s.title, s.started, p.with_extension("aac")))
+        })
+        .collect()
+}
+
 /// An unfinished recording found at start-up.
 pub struct Pending {
     pub stream: PathBuf,

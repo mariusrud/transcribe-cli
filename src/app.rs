@@ -131,6 +131,20 @@ pub struct App {
     pub page: usize,
 }
 
+/// Puts `text` on the clipboard; the status message says how it went.
+fn copy(text: &str, what: &str) -> (String, bool) {
+    use std::io::Write;
+    let done = std::process::Command::new("/usr/bin/pbcopy")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut c| {
+            c.stdin.take().unwrap().write_all(text.as_bytes())?;
+            c.wait()
+        })
+        .is_ok_and(|s| s.success());
+    if done { (format!("copied the {what}"), false) } else { (format!("could not copy the {what}"), true) }
+}
+
 impl App {
     pub fn new(cfg: Config) -> App {
         // A recording nothing could save (the watchdog did not run either) is saved now.
@@ -202,8 +216,9 @@ impl App {
         self.overlay = Some(Overlay::NewRecording { name, error: None });
     }
 
-    /// Stops the recording, saves it into the recordings folder and selects it in the list.
-    fn stop_recording(&mut self) {
+    /// Stops the recording, saves it into the recordings folder and selects it in the list; with
+    /// `transcribe`, goes straight on to transcribing it (and attaching the transcript).
+    fn stop_recording(&mut self, transcribe: bool) {
         let Screen::Recording(rec) = std::mem::replace(&mut self.screen, Screen::Input) else { return };
         let title = rec.title.clone();
         match rec.stop(&self.cfg.recordings_dir) {
@@ -211,9 +226,12 @@ impl App {
                 self.source = Source::Recordings;
                 self.reload(Some(&path));
                 self.message = Some((format!("saved {title} to {}", paths::tilde(&self.cfg.recordings_dir)), false));
+                if transcribe {
+                    self.start(path, Some(title));
+                }
             }
             Err(e) => {
-                self.message = Some((format!("{e}; it is kept and offered again at the next start"), true));
+                self.message = Some((format!("{e}; it is kept and saved at the next start"), true));
             }
         }
     }
@@ -251,6 +269,18 @@ impl App {
                     Config::learn(&mut self.cfg.diar_rtf, self.cfg.diar_overhead, p.duration, took.as_secs_f64());
                 }
                 let _ = self.cfg.save();
+                // The app's own recordings carry their transcript; other files are left as they are.
+                if t.source.starts_with(&self.cfg.recordings_dir) {
+                    self.message = Some(match pipeline::attach(&t) {
+                        Ok(()) => {
+                            if let Some(m) = self.memos.items.iter_mut().find(|m| m.path == t.source) {
+                                m.transcribed = true;
+                            }
+                            ("transcript attached to the recording".into(), false)
+                        }
+                        Err(e) => (e.to_string(), true),
+                    });
+                }
                 self.screen = Screen::Doc { t, scroll: 0 };
             }
             Err(e) => {
@@ -289,7 +319,7 @@ impl App {
                 job.cancel();
             }
             // Quitting mid-recording saves it; it is never thrown away.
-            self.stop_recording();
+            self.stop_recording(false);
             self.quit = true;
             return;
         }
@@ -311,14 +341,23 @@ impl App {
                     KeyCode::Up | KeyCode::Char('k') => *sel = sel.saturating_sub(1),
                     KeyCode::Home | KeyCode::Char('g') => *sel = 0,
                     KeyCode::End | KeyCode::Char('G') => *sel = n.saturating_sub(1),
-                    KeyCode::Char('r') => self.reload(None),
-                    KeyCode::Char('n') => self.new_recording(),
+                    // n records; r does too, unadvertised. R reads the lists again.
+                    KeyCode::Char('n') | KeyCode::Char('r') => self.new_recording(),
+                    KeyCode::Char('R') => self.reload(None),
                     KeyCode::Char(',') => self.open_settings(),
                     KeyCode::Enter => {
                         let i = self.sel[(tab == Source::Recordings) as usize];
                         if let Some(memo) = self.shown(tab).get(i) {
                             let (path, title) = (memo.path.clone(), memo.title.clone());
-                            self.start(path, Some(title));
+                            // A recording with its transcript attached opens straight away.
+                            match memo.transcribed.then(|| pipeline::attached(&path)).flatten() {
+                                Some(mut t) => {
+                                    t.title = Some(title);
+                                    self.message = None;
+                                    self.screen = Screen::Doc { t, scroll: 0 };
+                                }
+                                None => self.start(path, Some(title)),
+                            }
                         }
                     }
                     _ => {}
@@ -342,7 +381,7 @@ impl App {
             }
             Screen::Recording(_) => {
                 if matches!(k.code, KeyCode::Enter | KeyCode::Esc | KeyCode::Char('s') | KeyCode::Char('q')) {
-                    self.stop_recording();
+                    self.stop_recording(true);
                 }
             }
             Screen::Doc { t, scroll } => {
@@ -363,6 +402,28 @@ impl App {
                     }
                     KeyCode::Char(',') => self.open_settings(),
                     KeyCode::Char('n') => self.new_file(),
+                    // ←/h toward newer transcripts (past the newest: the list), →/l toward older ones.
+                    KeyCode::Left | KeyCode::Char('h') => {
+                        let from = t.source.clone();
+                        self.step_doc(&from, -1);
+                    }
+                    KeyCode::Right | KeyCode::Char('l') => {
+                        let from = t.source.clone();
+                        self.step_doc(&from, 1);
+                    }
+                    // c copies the transcript, C its recording's path, for pasting to an agent.
+                    KeyCode::Char('c') => {
+                        let title = t.name();
+                        self.message = Some(copy(&t.markdown(&title), "transcript"));
+                    }
+                    KeyCode::Char('C') => {
+                        let p = t.source.display().to_string();
+                        self.message = Some(copy(&p, "recording's path"));
+                    }
+                    KeyCode::Char('t') => {
+                        let (path, title) = (t.source.clone(), t.title.clone());
+                        self.start(path, title);
+                    }
                     KeyCode::Char('x') | KeyCode::Backspace | KeyCode::Delete => {
                         let path = t.source.clone();
                         if path.starts_with(memos::dir()) {
@@ -378,6 +439,45 @@ impl App {
                     _ => {}
                 }
             }
+        }
+    }
+
+    /// Moves from the transcript of `from` to the next transcribed recording, newest first;
+    /// `by` -1 is newer, 1 older. Past the newest, or from a file outside the list, -1 goes back
+    /// to the list with `from` selected.
+    fn step_doc(&mut self, from: &Path, by: isize) {
+        let list: Vec<(PathBuf, String)> = self
+            .shown(Source::Recordings)
+            .into_iter()
+            .filter(|m| m.transcribed)
+            .map(|m| (m.path.clone(), m.title.clone()))
+            .collect();
+        let here = list.iter().position(|(p, _)| p == from);
+        let next = match (here, by) {
+            (Some(i), -1) => i.checked_sub(1),
+            (Some(i), _) => Some(i + 1).filter(|j| *j < list.len()),
+            (None, _) => None,
+        };
+        match next.and_then(|j| list.get(j)) {
+            Some((path, title)) => match pipeline::attached(path) {
+                Some(mut t) => {
+                    t.title = Some(title.clone());
+                    self.message = None;
+                    self.screen = Screen::Doc { t, scroll: 0 };
+                }
+                None => self.message = Some((format!("could not read the transcript in {title}"), true)),
+            },
+            None if by < 0 => {
+                self.screen = Screen::Input;
+                self.input = Field::default();
+                if here.is_some() {
+                    self.source = Source::Recordings;
+                    if let Some(i) = self.shown(Source::Recordings).iter().position(|m| m.path == from) {
+                        self.sel[1] = i;
+                    }
+                }
+            }
+            None => self.message = Some(("no older transcripts".into(), false)),
         }
     }
 

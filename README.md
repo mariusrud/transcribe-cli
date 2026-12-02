@@ -14,6 +14,12 @@ transcript then labels the person at this Mac **You**. Computer audio comes from
 helper (`tap/tap.swift`, a Core Audio process tap, macOS 14.2+), built by `build.rs` and embedded
 in the binary. Level meters show each input, with a warning when the mic hears only silence.
 
+Stopping a recording transcribes it straight away, and the transcript is attached to the
+recording itself (an `.m4a` metadata entry; the audio is copied untouched), as Voice Memos does
+with its own. The list marks those with ✎ and Enter opens them without running the models again;
+`t` on the transcript page redoes it, `s` exports a `.md`, `x` moves the recording to the Trash, `c` copies the transcript and `C` the recording's path.
+Files outside the recordings folder are never modified.
+
 However the app ends mid-recording (Esc, Ctrl-C, a crash, a kill, a closed terminal), the
 recording stops and is saved where it stopped; a recording in progress lives in
 `~/.local/state/transcribe/recording/` until then.
@@ -21,6 +27,14 @@ recording stops and is saved where it stopped; a recording in progress lives in
 macOS asks once each for the terminal app (in Rex, that is Rex Server): Microphone on the first
 recording, Screen & System Audio Recording on the first call recording (refused, the computer
 channel is silent, not an error), and Full Disk Access to list Voice Memos.
+
+For agents and scripts, without the TUI (`ts --help`):
+
+    ts list [--json]              recordings and Voice Memos, newest first (✎ transcribed)
+    ts show NAME|latest [--json]  print a transcript, transcribing (and attaching) first if needed
+    ts search WORDS               transcript lines containing every word
+    ts path NAME|latest           the audio file
+    ts live                       what is recording now, and where its audio is growing
 
 Needs `ffmpeg`, `parakeet-mlx` and `nemo-speech` on PATH, with the models already in the
 Hugging Face cache. Settings live in `~/.config/transcribe/config.toml` (press `,` in the app).

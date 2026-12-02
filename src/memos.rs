@@ -24,6 +24,7 @@ pub enum Origin {
     Folder,
 }
 
+#[derive(Clone)]
 pub struct Memo {
     pub origin: Origin,
     /// Only a placeholder is on the Mac; the file downloads from iCloud when chosen.
@@ -35,6 +36,8 @@ pub struct Memo {
     pub path: PathBuf,
     /// Bytes on disk.
     pub size: u64,
+    /// Carries a transcript this app attached (`pipeline::attached`).
+    pub transcribed: bool,
 }
 
 pub enum VoiceMemos {
@@ -112,6 +115,7 @@ fn folder_recordings(folder: &Path) -> Vec<Memo> {
                 date,
                 duration: if in_cloud { None } else { mp4_duration(&real) },
                 size: if in_cloud { 0 } else { meta.len() },
+                transcribed: !in_cloud && crate::pipeline::has_attached(&real),
                 path: real,
             })
         })
@@ -204,6 +208,7 @@ fn from_db(dir: &Path, limit: usize) -> Option<Vec<Memo>> {
                     date: r["date"].as_f64().map(|d| (d + CORE_DATA_EPOCH) as i64),
                     duration: r["duration"].as_f64(),
                     size: std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
+                    transcribed: false,
                     path,
                 })
             })
@@ -227,6 +232,7 @@ fn from_files(files: Vec<PathBuf>) -> Vec<Memo> {
                 date,
                 duration: None,
                 size: std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0),
+                transcribed: false,
                 path: p,
             }
         })

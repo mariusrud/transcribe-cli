@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::{Config, home};
@@ -48,15 +49,19 @@ pub struct Progress {
     pub diar: Stage,
 }
 
+#[derive(Serialize, Deserialize)]
 pub struct Turn {
     pub speaker: usize,
     pub start: f64,
     pub text: String,
 }
 
+#[derive(Serialize, Deserialize)]
 pub struct Transcript {
+    #[serde(skip)]
     pub source: PathBuf,
     /// The Voice Memos title, when it came from there; otherwise the file name stands in.
+    #[serde(skip)]
     pub title: Option<String>,
     pub duration: f64,
     pub speakers: usize,
@@ -395,6 +400,85 @@ fn you_speakers(energy: &[(f64, f64)], segs: &[Segment]) -> Vec<usize> {
     sums.into_iter().filter(|(_, (l, r))| 10.0 * ((l + 1e-12) / (r + 1e-12)).log10() > 6.0).map(|(s, _)| s).collect()
 }
 
+/// The metadata key that holds an attached transcript, as JSON, inside an `.m4a`.
+const ATTACHED: &str = "transcribe_transcript";
+
+/// Writes the transcript into the recording itself, as Voice Memos does with its own: a
+/// metadata entry, the audio copied untouched. A temporary file beside it, then a rename, so the
+/// recording is never half-written.
+pub fn attach(t: &Transcript) -> Result<()> {
+    let src = &t.source;
+    let name = src.file_name().ok_or_else(|| anyhow!("not a file"))?.to_string_lossy().to_string();
+    let tmp = src.with_file_name(format!(".{name}.attach.m4a"));
+    let out = Command::new(tool("ffmpeg"))
+        .args(["-v", "error", "-y", "-i"])
+        .arg(src)
+        .args(["-map", "0", "-map_metadata", "0", "-c", "copy", "-movflags", "+faststart+use_metadata_tags"])
+        .args(["-metadata", &format!("{ATTACHED}={}", serde_json::to_string(t)?)])
+        .arg(&tmp)
+        .output()
+        .context("could not run ffmpeg")?;
+    if !out.status.success() {
+        let _ = std::fs::remove_file(&tmp);
+        bail!("could not attach the transcript: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    // Keep the recording's date: the list orders by it and `latest` means the newest recording.
+    if let Ok(when) = std::fs::metadata(src).and_then(|m| m.modified()) {
+        let _ = std::fs::File::options().write(true).open(&tmp).and_then(|f| f.set_modified(when));
+    }
+    std::fs::rename(&tmp, src)?;
+    Ok(())
+}
+
+/// The transcript attached to a recording, if it has one.
+pub fn attached(path: &Path) -> Option<Transcript> {
+    let out = Command::new(tool("ffprobe"))
+        .args(["-v", "error", "-show_entries", &format!("format_tags={ATTACHED}"), "-of", "json"])
+        .arg(path)
+        .output()
+        .ok()?;
+    let v: Value = serde_json::from_slice(&out.stdout).ok()?;
+    let mut t: Transcript = serde_json::from_str(v["format"]["tags"][ATTACHED].as_str()?).ok()?;
+    t.source = path.to_path_buf();
+    Some(t)
+}
+
+/// A cheap check for the list: reads only the file's `moov` box (its index and metadata), where
+/// `attach` puts the transcript, not the audio.
+pub fn has_attached(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else { return false };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut at = 0u64;
+    while at + 8 <= len {
+        let mut head = [0u8; 16];
+        if f.seek(SeekFrom::Start(at)).is_err() || f.read_exact(&mut head[..8]).is_err() {
+            return false;
+        }
+        let mut size = u32::from_be_bytes(head[..4].try_into().unwrap()) as u64;
+        let mut body = 8;
+        if size == 1 {
+            if f.read_exact(&mut head[8..16]).is_err() {
+                return false;
+            }
+            size = u64::from_be_bytes(head[8..16].try_into().unwrap());
+            body = 16;
+        } else if size == 0 {
+            size = len - at;
+        }
+        if &head[4..8] == b"moov" {
+            let mut buf = Vec::new();
+            return f.take(size.saturating_sub(body).min(64 << 20)).read_to_end(&mut buf).is_ok()
+                && buf.windows(ATTACHED.len()).any(|w| w == ATTACHED.as_bytes());
+        }
+        if size < 8 {
+            return false;
+        }
+        at += size;
+    }
+    false
+}
+
 impl Transcript {
     /// "You" for the person at this Mac on a call; the others "Speaker 1", "Speaker 2", ….
     pub fn label(&self, speaker: usize) -> String {
@@ -482,5 +566,44 @@ mod tests {
     fn clock_formats() {
         assert_eq!(clock(65.0), "1:05");
         assert_eq!(clock(3725.0), "1:02:05");
+    }
+}
+
+#[cfg(test)]
+mod attach_tests {
+    use super::*;
+
+    #[test]
+    fn a_transcript_rides_inside_the_recording() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("Recording-0001.m4a");
+        let ok = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=d=2", "-c:a", "aac"])
+            .arg(&f)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        assert!(!has_attached(&f));
+        let t = Transcript {
+            source: f.clone(),
+            title: None,
+            duration: 2.0,
+            speakers: 2,
+            you: Some(1),
+            turns: vec![Turn { speaker: 1, start: 0.5, text: "Hello, \"quoted\" = fine".into() }],
+        };
+        attach(&t).unwrap();
+        assert!(has_attached(&f));
+        let back = attached(&f).unwrap();
+        assert_eq!((back.speakers, back.you, back.turns[0].text.as_str()), (2, Some(1), "Hello, \"quoted\" = fine"));
+        assert!((duration_of(&f).unwrap() - 2.0).abs() < 0.1);
+        // The recording keeps its date.
+        let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        std::fs::File::options().write(true).open(&f).unwrap().set_modified(old).unwrap();
+        attach(&t).unwrap();
+        assert_eq!(std::fs::metadata(&f).unwrap().modified().unwrap(), old);
+        // Only the recording remains: no temporary file left beside it.
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1);
     }
 }

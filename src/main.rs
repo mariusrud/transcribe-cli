@@ -2,6 +2,7 @@
 //! entirely on this Mac. Parakeet writes the words, Nemotron 3 Diarization says who spoke.
 
 mod app;
+mod cli;
 mod config;
 mod memos;
 mod paths;
@@ -22,9 +23,14 @@ use app::{App, Screen};
 const HELP: &str = "transcribe — speaker-labelled transcripts, on this Mac
 
 usage: transcribe [AUDIO]      (also: ts)
+       ts list [--json]              recordings and Voice Memos, newest first (✎ transcribed)
+       ts show NAME|latest [--json]  print a transcript, transcribing first if needed
+       ts search WORDS               lines of transcripts containing every word
+       ts path NAME|latest           the audio file
+       ts live                       what is recording now
 
-Opens on your recent Voice Memos (←→: type or drop a path instead);
-with AUDIO it starts on that file at once. Listing Voice Memos needs
+Opens on your recordings (←→: Voice Memos, or type or drop a path);
+with AUDIO it starts on that file at once. NAME is a title or a unique part of one. Listing Voice Memos needs
 Full Disk Access for the terminal app (System Settings > Privacy & Security).
 Needs ffmpeg, parakeet-mlx and nemo-speech on PATH.
 Settings: ~/.config/transcribe/config.toml (or press , in the app).";
@@ -38,6 +44,17 @@ fn main() -> Result<()> {
     if args.first().map(String::as_str) == Some(recorder::GUARD) {
         recorder::guard(&args[1..]);
         return Ok(());
+    }
+    let json = args.iter().any(|a| a == "--json");
+    let rest: Vec<&str> = args.iter().skip(1).filter(|a| *a != "--json").map(String::as_str).collect();
+    let query = rest.join(" ");
+    match args.first().map(String::as_str) {
+        Some("list") => return cli::list(&config::Config::load(), json),
+        Some("show") => return cli::show(&mut config::Config::load(), &query, json),
+        Some("search") => return cli::search(&config::Config::load(), &query),
+        Some("path") => return cli::path(&config::Config::load(), &query),
+        Some("live") => return cli::live(),
+        _ => {}
     }
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!("{HELP}");

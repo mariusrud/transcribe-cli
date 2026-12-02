@@ -151,7 +151,11 @@ fn draw_input(f: &mut Frame, app: &App, area: Rect) -> Option<Position> {
     f.render_widget(Paragraph::new(tabs(app.source)), top);
     let body = Rect { x: body.x + 1, width: body.width.saturating_sub(2), ..body };
     let (cursor, help) = match app.source {
-        Source::Memos | Source::Recordings => {
+        Source::Recordings => {
+            draw_memos(f, app, body);
+            (None, " ↑↓ choose · Enter open · n record · ←→ tabs · , settings · Esc quit")
+        }
+        Source::Memos => {
             draw_memos(f, app, body);
             (None, " ↑↓ choose · Enter transcribe · n record · ←→ tabs · , settings · Esc quit")
         }
@@ -221,7 +225,8 @@ fn draw_memos(f: &mut Frame, app: &App, area: Rect) {
             let date = m.date.map(memos::when).unwrap_or_default();
             let length = m.duration.map(clock).unwrap_or_default();
             let size = if m.in_cloud { "☁ iCloud".to_string() } else { memos::size(m.size) };
-            let right = format!("{date}  {length:>7}  {size:>8}");
+            let mark = if m.transcribed { "✎ " } else { "  " };
+            let right = format!("{mark}{date}  {length:>7}  {size:>8}");
             row_line(m.title.clone(), right, area.width, Style::new(), Style::new().fg(DIM))
         })
         .collect();
@@ -300,7 +305,7 @@ fn draw_recording(f: &mut Frame, rec: &Recording, area: Rect) {
         f.render_widget(Paragraph::new("in Privacy & Security › Screen & System Audio Recording.".fg(DIM)), w2);
     }
     f.render_widget(
-        Paragraph::new("Enter stop and save".fg(DIM)),
+        Paragraph::new("Enter stop, save and transcribe".fg(DIM)),
         rows[inner.height.saturating_sub(1).min(11) as usize],
     );
 }
@@ -435,7 +440,9 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     }
     let keys = match (&app.screen, app.overlay.is_some()) {
         (_, true) => "",
-        (Screen::Doc { .. }, _) => "↑↓/jk scroll  space page  g/G ends  s save  x delete  , settings  n new  q quit ",
+        (Screen::Doc { .. }, _) => {
+            "↑↓/jk scroll  space page  g/G ends  ←→ next  s save  c copy  t redo  x delete  n new  q quit "
+        }
         _ => "",
     };
     let left_w: usize = spans.iter().map(|s| s.content.width()).sum();

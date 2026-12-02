@@ -4,6 +4,7 @@
 mod app;
 mod cli;
 mod config;
+mod live;
 mod memos;
 mod paths;
 mod pipeline;
@@ -27,7 +28,7 @@ usage: transcribe [AUDIO]      (also: ts)
        ts show NAME|latest [--json]  print a transcript, transcribing first if needed
        ts search WORDS               lines of transcripts containing every word
        ts path NAME|latest           the audio file
-       ts live                       what is recording now
+       ts live                       what is recording now, and its live transcript
 
 Opens on your recordings (←→: Voice Memos, or type or drop a path);
 with AUDIO it starts on that file at once. NAME is a title or a unique part of one. Listing Voice Memos needs

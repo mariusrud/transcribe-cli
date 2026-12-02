@@ -142,7 +142,13 @@ pub fn live() -> Result<()> {
     for (title, started, stream) in now {
         let secs =
             (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64 - started).max(0);
-        println!("{title} · recording for {} · {}", clock(secs as f64), stream.display());
+        println!("# {title} · recording for {} · {}\n", clock(secs as f64), stream.display());
+        // The live transcript so far, for an agent following the meeting.
+        match std::fs::read_to_string(crate::live::file_for(&stream)) {
+            Ok(t) if !t.trim().is_empty() => print!("{t}"),
+            Ok(_) => println!("(no words yet)"),
+            Err(_) => println!("(no live transcript for this recording)"),
+        }
     }
     std::io::stdout().flush()?;
     Ok(())

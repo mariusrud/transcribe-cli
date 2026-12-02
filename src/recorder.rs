@@ -85,6 +85,8 @@ pub struct Recording {
     child: Child,
     stdin: Option<ChildStdin>,
     tap: Option<Child>,
+    /// The live transcript, when it could start.
+    pub live: Option<crate::live::Live>,
 }
 
 /// The embedded system-audio helper, written out beside the state on first use.
@@ -315,7 +317,21 @@ impl Recording {
             }
         });
         let stdin = child.stdin.take();
-        Ok(Recording { title: title.into(), device, started: Instant::now(), level, stream, call, child, stdin, tap })
+        // `TRANSCRIBE_LIVE=0` records without the live transcript (tests).
+        let live =
+            (std::env::var("TRANSCRIBE_LIVE").as_deref() != Ok("0")).then(|| crate::live::Live::start(&stream, call));
+        Ok(Recording {
+            title: title.into(),
+            device,
+            started: Instant::now(),
+            level,
+            stream,
+            call,
+            child,
+            stdin,
+            tap,
+            live,
+        })
     }
 
     /// ffmpeg exited on its own: the microphone could not be opened, or was refused.
@@ -323,6 +339,7 @@ impl Recording {
         match self.child.try_wait() {
             Ok(Some(_)) => {
                 self.end_tap();
+                self.live = None;
                 let log = self.level.lock().unwrap().log.clone();
                 let detail = log.iter().rev().find(|l| l.to_lowercase().contains("error")).or(log.last());
                 Some(format!(
@@ -356,6 +373,9 @@ impl Recording {
             std::thread::sleep(Duration::from_millis(50));
         }
         self.end_tap();
+        if let Some(l) = self.live.take() {
+            l.finish();
+        }
         finish(&self.stream, &self.title, dest)
     }
 
@@ -401,6 +421,13 @@ pub fn guard(args: &[String]) {
             }
             if alive(ff) {
                 unsafe { libc::kill(ff, libc::SIGKILL) };
+            }
+            // And the live transcript's server, which would otherwise outlive the app.
+            if let Some(pid) = std::fs::read_to_string(Path::new(stream).with_extension("live.pid"))
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+            {
+                unsafe { libc::kill(pid, libc::SIGKILL) };
             }
             let _ = finish(Path::new(stream), title, Path::new(dest));
             return;
@@ -503,6 +530,10 @@ pub fn finish(stream: &Path, title: &str, dest: &Path) -> Result<PathBuf> {
     }
     let _ = std::fs::remove_file(stream);
     let _ = std::fs::remove_file(stream.with_extension("json"));
+    // The live draft: the full transcription replaces it.
+    for ext in ["live.md", "live.log", "live.pid"] {
+        let _ = std::fs::remove_file(stream.with_extension(ext));
+    }
     Ok(target)
 }
 

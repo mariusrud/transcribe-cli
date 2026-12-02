@@ -261,7 +261,9 @@ fn meter(f: &mut Frame, label: String, db: Option<f64>, silent_for: u64, rows: [
 /// The recording screen: a running clock, the input levels, and a warning when it hears nothing.
 fn draw_recording(f: &mut Frame, rec: &Recording, area: Rect) {
     let lv = rec.level.lock().unwrap();
-    let r = centred(area, 76, if rec.call { 15 } else { 13 });
+    // With a live transcript the box grows to show its last lines.
+    let live_rows: u16 = if rec.live.is_some() { (area.height.saturating_sub(17)).clamp(4, 14) } else { 0 };
+    let r = centred(area, 76, if rec.call { 15 } else { 13 } + live_rows);
     let block = Block::new()
         .borders(Borders::ALL)
         .title(format!(" ● recording · {} ", rec.title))
@@ -304,10 +306,33 @@ fn draw_recording(f: &mut Frame, rec: &Recording, area: Rect) {
         );
         f.render_widget(Paragraph::new("in Privacy & Security › Screen & System Audio Recording.".fg(DIM)), w2);
     }
-    f.render_widget(
-        Paragraph::new("Enter stop, save and transcribe".fg(DIM)),
-        rows[inner.height.saturating_sub(1).min(11) as usize],
-    );
+    if let Some(live) = &rec.live {
+        let g = live.text.lock().unwrap();
+        let area = Rect { y: inner.y + inner.height.saturating_sub(live_rows + 2), height: live_rows, ..inner };
+        let mut head: Vec<Line> = vec![Line::from("Live transcript".fg(DIM).bold())];
+        if let Some(e) = &g.error {
+            head.push(Line::from(e.clone().fg(ERROR)));
+        } else if !g.status.is_empty() {
+            head.push(Line::from(g.status.clone().fg(DIM)));
+        } else if g.lines.is_empty() && g.partial.trim().is_empty() {
+            head.push(Line::from("listening…".fg(DIM)));
+        }
+        // The newest lines that fit, wrapped, with the line being heard last.
+        let mut body: Vec<Line> = g.lines.iter().map(|l| Line::from(l.clone())).collect();
+        if !g.partial.trim().is_empty() {
+            body.push(Line::from(g.partial.trim().to_string().fg(DIM)));
+        }
+        let hh = (head.len() as u16).min(live_rows);
+        let room = live_rows - hh;
+        f.render_widget(Paragraph::new(head), Rect { height: hh, ..area });
+        let total = Paragraph::new(body.clone()).wrap(Wrap { trim: true }).line_count(area.width) as u16;
+        f.render_widget(
+            Paragraph::new(body).wrap(Wrap { trim: true }).scroll((total.saturating_sub(room), 0)),
+            Rect { y: area.y + hh, height: room, ..area },
+        );
+    }
+    let foot = Rect { y: inner.y + inner.height.saturating_sub(1), height: 1, ..inner };
+    f.render_widget(Paragraph::new("Enter stop, save and transcribe".fg(DIM)), foot);
 }
 
 fn draw_path(f: &mut Frame, app: &App, area: Rect) -> Option<Position> {

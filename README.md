@@ -14,6 +14,13 @@ transcript then labels the person at this Mac **You**. Computer audio comes from
 helper (`tap/tap.swift`, a Core Audio process tap, macOS 14.2+), built by `build.rs` and embedded
 in the binary. Level meters show each input, with a warning when the mic hears only silence.
 
+While recording, a live transcript runs beside it: Nemotron Speech Streaming (`nemotron-en`,
+fetched once with `nemo-speech pull nemotron-en`) in a local `nemo-speech serve`, fed by
+following the recording's file, so it can never stall the recording. Finished lines show on the
+recording screen and grow in a `.live.md` that `ts live` prints, for an agent following the
+meeting; on a call they are labelled You and Them. It has no room speaker labels (the streaming
+diarizer could not tell three people apart), and the full pass at the end replaces it.
+
 Stopping a recording transcribes it straight away, and the transcript is attached to the
 recording itself (an `.m4a` metadata entry; the audio is copied untouched), as Voice Memos does
 with its own. The list marks those with ✎ and Enter opens them without running the models again;
@@ -34,7 +41,7 @@ For agents and scripts, without the TUI (`ts --help`):
     ts show NAME|latest [--json]  print a transcript, transcribing (and attaching) first if needed
     ts search WORDS               transcript lines containing every word
     ts path NAME|latest           the audio file
-    ts live                       what is recording now, and where its audio is growing
+    ts live                       what is recording now, with its live transcript so far
 
 Needs `ffmpeg`, `parakeet-mlx` and `nemo-speech` on PATH, with the models already in the
 Hugging Face cache. Settings live in `~/.config/transcribe/config.toml` (press `,` in the app).

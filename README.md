@@ -37,6 +37,7 @@ channel is silent, not an error), and Full Disk Access to list Voice Memos.
 
 For agents and scripts, without the TUI (`ts --help`):
 
+    ts start [NAME]               record now: mic only, live transcript, next Recording-NNNN
     ts list [--json]              recordings and Voice Memos, newest first (✎ transcribed)
     ts show NAME|latest [--json]  print a transcript, transcribing (and attaching) first if needed
     ts search WORDS               transcript lines containing every word

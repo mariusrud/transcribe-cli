@@ -24,6 +24,7 @@ use app::{App, Screen};
 const HELP: &str = "transcribe — speaker-labelled transcripts, on this Mac
 
 usage: transcribe [AUDIO]      (also: ts)
+       ts start [NAME]               record now: mic only, live transcript, next Recording-NNNN
        ts list [--json]              recordings and Voice Memos, newest first (✎ transcribed)
        ts show NAME|latest [--json]  print a transcript, transcribing first if needed
        ts search WORDS               lines of transcripts containing every word
@@ -65,7 +66,9 @@ fn main() -> Result<()> {
         bail!("transcribe needs a terminal");
     }
     let mut app = App::new(config::Config::load());
-    if !args.is_empty() {
+    if args.first().map(String::as_str) == Some("start") {
+        app.record_now((!query.trim().is_empty()).then(|| query.trim().to_string()));
+    } else if !args.is_empty() {
         app.start(paths::resolve(&args.join(" ")), None);
     }
 

@@ -210,6 +210,23 @@ impl App {
         self.memos.items.iter().filter(|m| Some(m.origin) == tab.origin()).collect()
     }
 
+    /// `ts start`: records at once, mic only, under `title` or the next free `Recording-NNNN`.
+    pub fn record_now(&mut self, title: Option<String>) {
+        self.source = Source::Recordings;
+        let title = title.unwrap_or_else(|| {
+            let dirs = [self.cfg.recordings_dir.as_path(), &recorder::state_dir()];
+            paths::next_numbered(&dirs, "Recording")
+        });
+        if title.contains('/') || title.starts_with('.') {
+            self.message = Some((format!("{title:?} cannot be a recording's name"), true));
+            return;
+        }
+        match Recording::start(&title, &self.cfg.recordings_dir, false) {
+            Ok(rec) => self.screen = Screen::Recording(rec),
+            Err(e) => self.message = Some((e.to_string(), true)),
+        }
+    }
+
     fn new_recording(&mut self) {
         let dirs = [self.cfg.recordings_dir.as_path(), &recorder::state_dir()];
         let name = Field::prefilled(paths::next_numbered(&dirs, "Recording"));

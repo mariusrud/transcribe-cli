@@ -56,6 +56,8 @@ pub struct Turn {
 
 pub struct Transcript {
     pub source: PathBuf,
+    /// The Voice Memos title, when it came from there; otherwise the file name stands in.
+    pub title: Option<String>,
     pub duration: f64,
     pub speakers: usize,
     pub turns: Vec<Turn>,
@@ -287,7 +289,7 @@ pub fn merge(source: &Path, duration: f64, words: &[Word], segs: &[Segment]) -> 
         }
         last_end = w.end;
     }
-    Transcript { source: source.to_path_buf(), duration, speakers: order.len(), turns }
+    Transcript { source: source.to_path_buf(), title: None, duration, speakers: order.len(), turns }
 }
 
 /// `m:ss`, or `h:mm:ss` past an hour.
@@ -301,10 +303,17 @@ pub fn clock(secs: f64) -> String {
 }
 
 impl Transcript {
+    /// What the recording is called: its Voice Memos title, else its file name.
+    pub fn name(&self) -> String {
+        self.title
+            .clone()
+            .unwrap_or_else(|| self.source.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())
+    }
+
     pub fn markdown(&self, title: &str) -> String {
         let mut out = format!(
             "# {title}\n\n{} · {} · {} speaker{}\n\n",
-            self.source.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+            self.name(),
             clock(self.duration),
             self.speakers,
             if self.speakers == 1 { "" } else { "s" }

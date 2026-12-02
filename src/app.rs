@@ -6,6 +6,7 @@ use std::sync::mpsc::TryRecvError;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::config::Config;
+use crate::memos::{self, Memos};
 use crate::paths;
 use crate::pipeline::{self, Job, Transcript};
 
@@ -52,9 +53,19 @@ impl Field {
     }
 }
 
+/// Where the start screen picks audio from; Tab switches.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Source {
+    Memos,
+    Path,
+}
+
+/// How many recent recordings the picker lists.
+const MEMO_LIMIT: usize = 50;
+
 pub enum Screen {
     Input,
-    Working { job: Job, file: PathBuf },
+    Working { job: Job, file: PathBuf, title: Option<String> },
     Doc { t: Transcript, scroll: usize },
 }
 
@@ -68,6 +79,11 @@ pub struct App {
     pub screen: Screen,
     pub overlay: Option<Overlay>,
     pub input: Field,
+    pub source: Source,
+    pub memos: Memos,
+    pub memo_sel: usize,
+    /// The app to grant Full Disk Access to, and its location, when it could be found.
+    pub host: Option<(String, PathBuf)>,
     /// The status-bar message, and whether it is an error.
     pub message: Option<(String, bool)>,
     pub quit: bool,
@@ -83,6 +99,10 @@ impl App {
             screen: Screen::Input,
             overlay: None,
             input: Field::default(),
+            source: Source::Memos,
+            memos: memos::load(MEMO_LIMIT),
+            memo_sel: 0,
+            host: memos::host_app(),
             message: None,
             quit: false,
             max_scroll: 0,
@@ -90,18 +110,34 @@ impl App {
         }
     }
 
-    pub fn start(&mut self, file: PathBuf) {
+    pub fn start(&mut self, file: PathBuf, title: Option<String>) {
         if !file.is_file() {
             self.message = Some((format!("no file at {}", paths::tilde(&file)), true));
             return;
         }
         self.message = None;
-        self.screen = Screen::Working { job: pipeline::start(file.clone(), self.cfg.clone()), file };
+        self.screen = Screen::Working { job: pipeline::start(file.clone(), self.cfg.clone()), file, title };
+    }
+
+    /// Back to the start screen, with the Voice Memos list read afresh.
+    fn new_file(&mut self) {
+        self.input = Field::default();
+        self.memos = memos::load(MEMO_LIMIT);
+        self.memo_sel = 0;
+        self.screen = Screen::Input;
+    }
+
+    fn memo_count(&self) -> usize {
+        match &self.memos {
+            Memos::Loaded(m) => m.len(),
+            _ => 0,
+        }
     }
 
     /// Picks up a finished job and learns its speed for the next estimate.
     pub fn tick(&mut self) {
-        let Screen::Working { job, .. } = &self.screen else { return };
+        let Screen::Working { job, title, .. } = &self.screen else { return };
+        let title = title.clone();
         let res = match job.result.try_recv() {
             Err(TryRecvError::Empty) => return,
             Ok(r) => r,
@@ -109,7 +145,8 @@ impl App {
         };
         let p = job.progress.lock().unwrap().clone();
         match res {
-            Ok(t) => {
+            Ok(mut t) => {
+                t.title = title;
                 if let Some(took) = p.asr.took {
                     Config::learn(&mut self.cfg.asr_rtf, self.cfg.asr_overhead, p.duration, took.as_secs_f64());
                 }
@@ -136,6 +173,7 @@ impl App {
             }
             Some(_) => {}
             None if matches!(self.screen, Screen::Input) => {
+                self.source = Source::Path;
                 // A dropped file arrives as a paste: show it as the plain path it resolves to.
                 let p = paths::resolve(s);
                 if p.is_file() {
@@ -160,9 +198,37 @@ impl App {
             return self.overlay_key(k);
         }
         match &mut self.screen {
+            Screen::Input if self.source == Source::Memos => {
+                let n = self.memo_count();
+                match k.code {
+                    KeyCode::Esc | KeyCode::Char('q') => self.quit = true,
+                    // ←→ switch source; Tab does too, unadvertised.
+                    KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => self.source = Source::Path,
+                    KeyCode::Down | KeyCode::Char('j') => self.memo_sel = (self.memo_sel + 1).min(n.saturating_sub(1)),
+                    KeyCode::Up | KeyCode::Char('k') => self.memo_sel = self.memo_sel.saturating_sub(1),
+                    KeyCode::Home | KeyCode::Char('g') => self.memo_sel = 0,
+                    KeyCode::End | KeyCode::Char('G') => self.memo_sel = n.saturating_sub(1),
+                    KeyCode::Char('r') => {
+                        self.memos = memos::load(MEMO_LIMIT);
+                        self.memo_sel = 0;
+                    }
+                    KeyCode::Char(',') => self.open_settings(),
+                    KeyCode::Enter => {
+                        if let Memos::Loaded(m) = &self.memos
+                            && let Some(memo) = m.get(self.memo_sel)
+                        {
+                            let (path, title) = (memo.path.clone(), memo.title.clone());
+                            self.start(path, Some(title));
+                        }
+                    }
+                    _ => {}
+                }
+            }
             Screen::Input => match k.code {
                 KeyCode::Esc => self.quit = true,
-                KeyCode::Enter => self.start(paths::resolve(&self.input.text)),
+                // The field has no caret movement, so ←→ are free to switch source.
+                KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => self.source = Source::Memos,
+                KeyCode::Enter => self.start(paths::resolve(&self.input.text), None),
                 KeyCode::Char(',') if self.input.text.is_empty() => self.open_settings(),
                 _ => {
                     self.input.edit(&k);
@@ -190,10 +256,7 @@ impl App {
                         self.overlay = Some(Overlay::Save { name, error: None });
                     }
                     KeyCode::Char(',') => self.open_settings(),
-                    KeyCode::Char('n') => {
-                        self.input = Field::default();
-                        self.screen = Screen::Input;
-                    }
+                    KeyCode::Char('n') => self.new_file(),
                     KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
                     _ => {}
                 }

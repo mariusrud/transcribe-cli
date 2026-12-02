@@ -3,6 +3,7 @@
 
 mod app;
 mod config;
+mod memos;
 mod paths;
 mod pipeline;
 mod ui;
@@ -21,7 +22,9 @@ const HELP: &str = "transcribe — speaker-labelled transcripts, on this Mac
 
 usage: transcribe [AUDIO]      (also: ts)
 
-Opens the app; with AUDIO it starts on that file at once.
+Opens on your recent Voice Memos (←→: type or drop a path instead);
+with AUDIO it starts on that file at once. Listing Voice Memos needs
+Full Disk Access for the terminal app (System Settings > Privacy & Security).
 Needs ffmpeg, parakeet-mlx and nemo-speech on PATH.
 Settings: ~/.config/transcribe/config.toml (or press , in the app).";
 
@@ -40,7 +43,7 @@ fn main() -> Result<()> {
     }
     let mut app = App::new(config::Config::load());
     if !args.is_empty() {
-        app.start(paths::resolve(&args.join(" ")));
+        app.start(paths::resolve(&args.join(" ")), None);
     }
 
     let mut terminal = ratatui::init();

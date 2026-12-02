@@ -141,7 +141,7 @@ fn draw_input(f: &mut Frame, app: &App, area: Rect) -> Option<Position> {
     let (cursor, help) = match app.source {
         Source::Memos => {
             draw_memos(f, app, body);
-            (None, " ↑↓ choose · ←→ file path · Enter transcribe · r refresh · , settings · q quit")
+            (None, " ↑↓ choose · ←→ file path · Enter transcribe · r refresh · , settings · Esc quit")
         }
         Source::Path => (draw_path(f, app, body), " ←→ Voice Memos · Enter transcribe · , settings · Esc quit"),
     };

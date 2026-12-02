@@ -201,6 +201,7 @@ impl App {
             Screen::Input if self.source == Source::Memos => {
                 let n = self.memo_count();
                 match k.code {
+                    // Esc quits as on the path tab; q too, unadvertised.
                     KeyCode::Esc | KeyCode::Char('q') => self.quit = true,
                     // ←→ switch source; Tab does too, unadvertised.
                     KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => self.source = Source::Path,

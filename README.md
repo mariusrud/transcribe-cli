@@ -5,14 +5,22 @@ Parakeet (`parakeet-mlx`) writes the words, Nemotron 3 Diarization (`nemo-speech
 
     transcribe [AUDIO]     # or: ts
 
-It opens on your recordings: recent Voice Memos and the recordings folder (iCloud Drive ›
-Recordings by default), newest first; ← → switch to typing or dropping a file path. `n`
-records from the Mac's default input, with a level meter and a warning when it hears only
-silence. However the app ends mid-recording (Esc, Ctrl-C, a crash, a kill, a closed terminal), the
+Three tabs, ← → between them: **Recordings** (the app's own, in iCloud Drive › Recordings by
+default, so they sync), **Voice Memos**, and **File path** (type or drop a file).
+
+`n` records. Choose **Mic only** for a room, or **Mic + computer audio** for a video call: the
+microphone goes on the left channel and everything the Mac plays on the right, and the
+transcript then labels the person at this Mac **You**. Computer audio comes from a small Swift
+helper (`tap/tap.swift`, a Core Audio process tap, macOS 14.2+), built by `build.rs` and embedded
+in the binary. Level meters show each input, with a warning when the mic hears only silence.
+
+However the app ends mid-recording (Esc, Ctrl-C, a crash, a kill, a closed terminal), the
 recording stops and is saved where it stopped; a recording in progress lives in
-`~/.local/state/transcribe/recording/` until then. macOS asks for microphone access on the first recording.
-Listing Voice Memos needs Full Disk Access for the terminal app (System Settings › Privacy &
-Security › Full Disk Access); without it the app says so and the path mode still works.
+`~/.local/state/transcribe/recording/` until then.
+
+macOS asks once each for the terminal app (in Rex, that is Rex Server): Microphone on the first
+recording, Screen & System Audio Recording on the first call recording (refused, the computer
+channel is silent, not an error), and Full Disk Access to list Voice Memos.
 
 Needs `ffmpeg`, `parakeet-mlx` and `nemo-speech` on PATH, with the models already in the
 Hugging Face cache. Settings live in `~/.config/transcribe/config.toml` (press `,` in the app).

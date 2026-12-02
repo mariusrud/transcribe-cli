@@ -59,9 +59,11 @@ pub fn dir() -> PathBuf {
 
 pub fn load(limit: usize, folder: &Path) -> Listing {
     let (mut items, voice_memos) = voice_memos(limit);
-    items.extend(folder_recordings(folder));
+    let mut recs = folder_recordings(folder);
+    recs.sort_by_key(|m| std::cmp::Reverse(m.date));
+    recs.truncate(limit);
+    items.extend(recs);
     items.sort_by_key(|m| std::cmp::Reverse(m.date));
-    items.truncate(limit);
     Listing { items, voice_memos }
 }
 

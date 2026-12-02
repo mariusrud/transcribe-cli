@@ -2,6 +2,8 @@
 //! decides it; dim borders, a cyan accent, reverse video for selection, the background never
 //! painted.
 
+use std::time::Instant;
+
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
@@ -12,7 +14,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, Field, Overlay, Screen, Source};
 use crate::config::Config;
-use crate::memos::{self, Origin, VoiceMemos};
+use crate::memos::{self, VoiceMemos};
 use crate::paths::tilde;
 use crate::pipeline::{Stage, clock};
 use crate::recorder::{Recording, SILENCE_DB};
@@ -98,7 +100,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             None
         }
         Screen::Recording(rec) => {
-            draw_recording(f, rec, &app.cfg, main);
+            draw_recording(f, rec, main);
             None
         }
     };
@@ -108,11 +110,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Some(Overlay::Settings { sel, editing, error }) => {
             cursor = draw_settings(f, &app.cfg, *sel, editing, error, main)
         }
-        Some(Overlay::NewRecording { name, error }) => {
-            let into = format!("records the default input into {}", tilde(&app.cfg.recordings_dir));
-            let help = "Enter start recording · type to rename · Esc cancel";
-            cursor = draw_name(f, " new recording ", &into, name, error, help, main)
-        }
+        Some(Overlay::NewRecording { name, error }) => cursor = draw_new_recording(f, &app.cfg, name, error, main),
         None => {}
     }
     if let Some(p) = cursor {
@@ -132,12 +130,13 @@ fn tabs(active: Source) -> Line<'static> {
             Span::styled(format!(" {label} "), Style::new().fg(DIM))
         }
     };
-    Line::from(vec![
-        Span::raw(" "),
-        tab("Recordings", active == Source::Memos),
-        Span::raw(" "),
-        tab("File path", active == Source::Path),
-    ])
+    let mut spans = vec![Span::raw(" ")];
+    for (label, s) in [("Recordings", Source::Recordings), ("Voice Memos", Source::Memos), ("File path", Source::Path)]
+    {
+        spans.push(tab(label, active == s));
+        spans.push(Span::raw(" "));
+    }
+    Line::from(spans)
 }
 
 fn draw_input(f: &mut Frame, app: &App, area: Rect) -> Option<Position> {
@@ -151,11 +150,11 @@ fn draw_input(f: &mut Frame, app: &App, area: Rect) -> Option<Position> {
     f.render_widget(Paragraph::new(tabs(app.source)), top);
     let body = Rect { x: body.x + 1, width: body.width.saturating_sub(2), ..body };
     let (cursor, help) = match app.source {
-        Source::Memos => {
+        Source::Memos | Source::Recordings => {
             draw_memos(f, app, body);
-            (None, " ↑↓ choose · Enter transcribe · n record · ←→ path · , settings · Esc quit")
+            (None, " ↑↓ choose · Enter transcribe · n record · ←→ tabs · , settings · Esc quit")
         }
-        Source::Path => (draw_path(f, app, body), " ←→ Recordings · Enter transcribe · , settings · Esc quit"),
+        Source::Path => (draw_path(f, app, body), " ←→ tabs · Enter transcribe · , settings · Esc quit"),
     };
     f.render_widget(Paragraph::new(help.fg(DIM)), keys);
     cursor
@@ -190,53 +189,73 @@ fn blocked_lines(app: &App) -> Vec<Line<'static>> {
 }
 
 fn draw_memos(f: &mut Frame, app: &App, area: Rect) {
-    let list = &app.memos.items;
-    let blocked = matches!(app.memos.voice_memos, VoiceMemos::Blocked);
+    let tab = app.source;
+    let list = app.shown(tab);
+    let sel = app.sel[(tab == Source::Recordings) as usize];
     if list.is_empty() {
-        let mut lines = if blocked { blocked_lines(app) } else { vec![Line::from("No recordings yet.".fg(DIM))] };
-        lines.extend([Line::from(""), Line::from("Press n to record, or → to drop a file.".fg(DIM))]);
+        let mut lines = match (tab, &app.memos.voice_memos) {
+            (Source::Memos, VoiceMemos::Blocked) => blocked_lines(app),
+            (Source::Memos, _) => vec![Line::from("No Voice Memos recordings found.".fg(DIM))],
+            _ => vec![
+                Line::from("No recordings yet.".fg(DIM)),
+                Line::from(""),
+                Line::from(format!("Press n to record into {}.", tilde(&app.cfg.recordings_dir)).fg(DIM)),
+            ],
+        };
+        if tab == Source::Memos {
+            lines.extend([Line::from(""), Line::from("Press n to record here instead.".fg(DIM))]);
+        }
         f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
         return;
     }
-    let mut area = area;
-    if blocked {
-        let note = "Voice Memos hidden: this terminal needs Full Disk Access (see README).";
-        f.render_widget(Paragraph::new(note.fg(DIM)), Rect { height: 1, ..area });
-        area = Rect { y: area.y + 2, height: area.height.saturating_sub(2), ..area };
-    }
     let rows = area.height as usize;
     // Keep the selection on screen, scrolling the list under it.
-    let first = app.memo_sel.saturating_sub(rows.saturating_sub(1));
+    let first = sel.saturating_sub(rows.saturating_sub(1));
     let lines: Vec<Line> = list
         .iter()
         .skip(first)
         .take(rows)
         .map(|m| {
-            // Fixed-width columns, flush right: where it lives, date, length, size.
-            let from = match (m.origin, m.in_cloud) {
-                (Origin::VoiceMemos, _) => "memo",
-                (Origin::Folder, false) => "folder",
-                (Origin::Folder, true) => "iCloud",
-            };
+            // Fixed-width columns, flush right: date, length, size (☁ when only in iCloud).
             let date = m.date.map(memos::when).unwrap_or_default();
             let length = m.duration.map(clock).unwrap_or_default();
-            let size = if m.in_cloud { "☁".to_string() } else { memos::size(m.size) };
-            let right = format!("{from:>6}  {date}  {length:>7}  {size:>8}");
+            let size = if m.in_cloud { "☁ iCloud".to_string() } else { memos::size(m.size) };
+            let right = format!("{date}  {length:>7}  {size:>8}");
             row_line(m.title.clone(), right, area.width, Style::new(), Style::new().fg(DIM))
         })
         .collect();
     f.render_widget(Paragraph::new(lines), area);
     // The selection is the whole row in reverse video, columns included.
-    if let Some(row) = app.memo_sel.checked_sub(first).filter(|r| *r < rows) {
+    if let Some(row) = sel.checked_sub(first).filter(|r| *r < rows) {
         let r = Rect { y: area.y + row as u16, height: 1, ..area };
         f.buffer_mut().set_style(r, Style::new().fg(Color::Reset).add_modifier(Modifier::REVERSED));
     }
 }
 
-/// The recording screen: a running clock, the input level, and a warning when it hears nothing.
-fn draw_recording(f: &mut Frame, rec: &Recording, cfg: &Config, area: Rect) {
+/// One labelled level meter: a name, its level on the right, then the bar from -60 to 0 dB.
+fn meter(f: &mut Frame, label: String, db: Option<f64>, silent_for: u64, rows: [Rect; 2]) {
+    let db = db.unwrap_or(f64::NEG_INFINITY);
+    let reading = if db.is_finite() { format!("{db:.0} dB") } else { "silence".into() };
+    f.render_widget(
+        Paragraph::new(row_line(label, reading, rows[0].width, Style::new(), Style::new().fg(DIM))),
+        rows[0],
+    );
+    let ratio = if db.is_finite() { ((db + 60.0) / 60.0).clamp(0.0, 1.0) } else { 0.0 };
+    f.render_widget(
+        LineGauge::default()
+            .ratio(ratio)
+            .label("")
+            .line_set(symbols::line::THICK)
+            .filled_style(Style::new().fg(if silent_for >= 5 { ERROR } else { DONE }))
+            .unfilled_style(Style::new().fg(DIM)),
+        rows[1],
+    );
+}
+
+/// The recording screen: a running clock, the input levels, and a warning when it hears nothing.
+fn draw_recording(f: &mut Frame, rec: &Recording, area: Rect) {
     let lv = rec.level.lock().unwrap();
-    let r = centred(area, 76, 13);
+    let r = centred(area, 76, if rec.call { 15 } else { 13 });
     let block = Block::new()
         .borders(Borders::ALL)
         .title(format!(" ● recording · {} ", rec.title))
@@ -244,55 +263,45 @@ fn draw_recording(f: &mut Frame, rec: &Recording, cfg: &Config, area: Rect) {
         .border_style(Style::new().fg(ERROR));
     let inner = block.inner(r).inner(ratatui::layout::Margin { horizontal: 1, vertical: 0 });
     f.render_widget(block, r);
-    let [_, clock_row, _, input, meter, _, warn1, warn2, _, keys] =
-        Layout::vertical([Constraint::Length(1); 10]).areas(inner);
+    let rows: Vec<Rect> = Layout::vertical([Constraint::Length(1); 12]).split(inner).to_vec();
     let el = rec.started.elapsed().as_secs_f64();
     f.render_widget(
         Paragraph::new(row_line(
             clock(el),
-            format!("{} · into {}", memos::size(rec.bytes()), tilde(&cfg.recordings_dir)),
-            clock_row.width,
+            memos::size(rec.bytes()),
+            rows[1].width,
             Style::new().bold(),
             Style::new().fg(DIM),
         )),
-        clock_row,
+        rows[1],
     );
-    let db = lv.db.unwrap_or(f64::NEG_INFINITY);
-    let label = if db.is_finite() { format!("{db:.0} dB") } else { "silence".into() };
-    f.render_widget(
-        Paragraph::new(row_line(
-            format!("Input: {}", rec.device),
-            label,
-            input.width,
-            Style::new(),
-            Style::new().fg(DIM),
-        )),
-        input,
-    );
-    // -60 dB to 0 dB across the bar.
-    let ratio = if db.is_finite() { ((db + 60.0) / 60.0).clamp(0.0, 1.0) } else { 0.0 };
-    let silent_for = lv.silent_since.map(|t| t.elapsed().as_secs()).unwrap_or(0);
-    let colour = if silent_for >= 5 { ERROR } else { DONE };
-    f.render_widget(
-        LineGauge::default()
-            .ratio(ratio)
-            .label("")
-            .line_set(symbols::line::THICK)
-            .filled_style(Style::new().fg(colour))
-            .unfilled_style(Style::new().fg(DIM)),
-        meter,
-    );
-    if lv.db.is_none() && el > 3.0 {
-        f.render_widget(Paragraph::new("Waiting for the microphone… (allow access if macOS asks)".fg(ERROR)), warn1);
-    } else if silent_for >= 5 {
-        let msg = format!("Silent for {}s (below {SILENCE_DB:.0} dB): is this the right input?", silent_for);
-        f.render_widget(Paragraph::new(msg.fg(ERROR)), warn1);
-        f.render_widget(
-            Paragraph::new("Lid closed? The built-in mic hears nothing: check Sound › Input.".fg(DIM)),
-            warn2,
-        );
+    let since = |t: Option<Instant>| t.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+    let mic_silent = since(lv.silent_since);
+    meter(f, format!("Mic: {}", rec.device), lv.db, mic_silent, [rows[3], rows[4]]);
+    let mut next = 6;
+    if rec.call {
+        // Nothing playing is normal between sentences, so this bar never turns red.
+        meter(f, "Computer audio".into(), lv.sys_db, 0, [rows[6], rows[7]]);
+        next = 9;
     }
-    f.render_widget(Paragraph::new("Enter stop and save".fg(DIM)), keys);
+    let (w1, w2) = (rows[next], rows[next + 1]);
+    if lv.db.is_none() && el > 3.0 {
+        f.render_widget(Paragraph::new("Waiting for the microphone… (allow access if macOS asks)".fg(ERROR)), w1);
+    } else if mic_silent >= 5 {
+        let msg = format!("Mic silent for {mic_silent}s (below {SILENCE_DB:.0} dB): is this the right input?");
+        f.render_widget(Paragraph::new(msg.fg(ERROR)), w1);
+        f.render_widget(Paragraph::new("Lid closed? The built-in mic hears nothing: check Sound › Input.".fg(DIM)), w2);
+    } else if rec.call && since(lv.sys_silent_since) >= 20 {
+        f.render_widget(
+            Paragraph::new("No computer audio yet. If the call is playing, allow your terminal".fg(DIM)),
+            w1,
+        );
+        f.render_widget(Paragraph::new("in Privacy & Security › Screen & System Audio Recording.".fg(DIM)), w2);
+    }
+    f.render_widget(
+        Paragraph::new("Enter stop and save".fg(DIM)),
+        rows[inner.height.saturating_sub(1).min(11) as usize],
+    );
 }
 
 fn draw_path(f: &mut Frame, app: &App, area: Rect) -> Option<Position> {
@@ -389,7 +398,7 @@ fn draw_doc(f: &mut Frame, app: &mut App, area: Rect) {
     for turn in &t.turns {
         let c = SPEAKERS[(turn.speaker.saturating_sub(1)) % SPEAKERS.len()];
         lines.push(Line::from(vec![
-            Span::styled(format!("Speaker {}", turn.speaker), Style::new().fg(c).bold()),
+            Span::styled(t.label(turn.speaker), Style::new().fg(c).bold()),
             Span::styled(format!("  {}", clock(turn.start)), Style::new().fg(DIM)),
         ]));
         lines.push(Line::from(turn.text.clone()));
@@ -462,6 +471,48 @@ fn draw_name(
     let (line, col) = field_line(name, field.width);
     f.render_widget(Paragraph::new(line), field);
     let msg = error.clone().unwrap_or_else(|| help.to_string());
+    f.render_widget(Paragraph::new(msg.fg(if error.is_some() { ERROR } else { DIM })), help_row);
+    Some(Position::new(field.x + col, field.y))
+}
+
+/// The name box plus the choice of what to record.
+fn draw_new_recording(
+    f: &mut Frame,
+    cfg: &Config,
+    name: &Field,
+    error: &Option<String>,
+    area: Rect,
+) -> Option<Position> {
+    let r = centred(area, 64, 9);
+    f.render_widget(Clear, r);
+    let block = Block::new().borders(Borders::ALL).title(" new recording ").border_style(Style::new().fg(ACCENT));
+    let inner = block.inner(r).inner(ratatui::layout::Margin { horizontal: 1, vertical: 0 });
+    f.render_widget(block, r);
+    let [mode, note, _, field, _, _, help_row] = Layout::vertical([Constraint::Length(1); 7]).areas(inner);
+    let choice = |label: &'static str, on: bool| {
+        if on {
+            Span::styled(
+                format!(" {label} "),
+                Style::new().fg(ACCENT).add_modifier(Modifier::REVERSED | Modifier::BOLD),
+            )
+        } else {
+            Span::styled(format!(" {label} "), Style::new().fg(DIM))
+        }
+    };
+    let call = cfg.computer_audio;
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            choice("Mic only", !call),
+            Span::raw(" "),
+            choice("Mic + computer audio", call),
+        ])),
+        mode,
+    );
+    let what = if call { "for calls: you left, the call right" } else { "for the room" };
+    f.render_widget(Paragraph::new(format!("{what} · into {}", tilde(&cfg.recordings_dir)).fg(DIM)), note);
+    let (line, col) = field_line(name, field.width);
+    f.render_widget(Paragraph::new(line), field);
+    let msg = error.clone().unwrap_or_else(|| "Enter record · ←→ mic / computer audio · Esc cancel".into());
     f.render_widget(Paragraph::new(msg.fg(if error.is_some() { ERROR } else { DIM })), help_row);
     Some(Position::new(field.x + col, field.y))
 }

@@ -21,6 +21,8 @@ pub struct Config {
     pub save_dir: PathBuf,
     /// Where finished recordings go, and the folder listed beside Voice Memos.
     pub recordings_dir: PathBuf,
+    /// The last choice in the new-recording box: also record what the Mac plays (calls).
+    pub computer_audio: bool,
     /// Seconds of work per second of audio, learned from past runs.
     pub asr_rtf: f64,
     pub diar_rtf: f64,
@@ -34,6 +36,7 @@ impl Default for Config {
         Config {
             save_dir: home().join("Downloads"),
             recordings_dir: home().join("Library/Mobile Documents/com~apple~CloudDocs/Recordings"),
+            computer_audio: false,
             asr_rtf: 0.02,
             diar_rtf: 0.03,
             asr_overhead: 4.0,

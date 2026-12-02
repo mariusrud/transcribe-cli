@@ -6,7 +6,7 @@ use std::sync::mpsc::TryRecvError;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::config::Config;
-use crate::memos::{self, Listing};
+use crate::memos::{self, Listing, Memo, Origin};
 use crate::paths;
 use crate::pipeline::{self, Job, Transcript};
 use crate::recorder::{self, Recording};
@@ -54,11 +54,30 @@ impl Field {
     }
 }
 
-/// Where the start screen picks audio from; Tab switches.
+/// Where the start screen picks audio from, in tab order; ←→ (and Tab) move between them.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Source {
     Memos,
+    Recordings,
     Path,
+}
+
+impl Source {
+    pub const ALL: [Source; 3] = [Source::Recordings, Source::Memos, Source::Path];
+
+    fn step(self, by: isize) -> Source {
+        let i = Source::ALL.iter().position(|s| *s == self).unwrap() as isize;
+        Source::ALL[(i + by).rem_euclid(3) as usize]
+    }
+
+    /// The recordings a list tab shows.
+    fn origin(self) -> Option<Origin> {
+        match self {
+            Source::Memos => Some(Origin::VoiceMemos),
+            Source::Recordings => Some(Origin::Folder),
+            Source::Path => None,
+        }
+    }
 }
 
 /// How many recent recordings the picker lists.
@@ -95,7 +114,8 @@ pub struct App {
     pub input: Field,
     pub source: Source,
     pub memos: Listing,
-    pub memo_sel: usize,
+    /// The selected row on the Voice Memos and the Recordings tab.
+    pub sel: [usize; 2],
     /// The app to grant Full Disk Access to, and its location, when it could be found.
     pub host: Option<(String, PathBuf)>,
     /// The status-bar message, and whether it is an error.
@@ -126,8 +146,8 @@ impl App {
             screen: Screen::Input,
             overlay: None,
             input: Field::default(),
-            source: Source::Memos,
-            memo_sel: 0,
+            source: Source::Recordings,
+            sel: [0, 0],
             host: memos::host_app(),
             message,
             quit: false,
@@ -135,6 +155,7 @@ impl App {
             page: 10,
         };
         if let Some(path) = saved {
+            app.source = Source::Recordings;
             app.reload(Some(&path));
         }
         app
@@ -156,14 +177,18 @@ impl App {
         self.screen = Screen::Input;
     }
 
-    /// Reads the recordings list again, selecting `select` when it is there.
+    /// Reads the lists again, selecting `select` on the Recordings tab when it is there.
     fn reload(&mut self, select: Option<&Path>) {
         self.memos = memos::load(MEMO_LIMIT, &self.cfg.recordings_dir);
-        self.memo_sel = select.and_then(|p| self.memos.items.iter().position(|m| m.path == p)).unwrap_or(0);
+        self.sel = [0, 0];
+        if let Some(i) = select.and_then(|p| self.shown(Source::Recordings).iter().position(|m| m.path == p)) {
+            self.sel[1] = i;
+        }
     }
 
-    fn memo_count(&self) -> usize {
-        self.memos.items.len()
+    /// The rows a list tab shows, newest first.
+    pub fn shown(&self, tab: Source) -> Vec<&Memo> {
+        self.memos.items.iter().filter(|m| Some(m.origin) == tab.origin()).collect()
     }
 
     fn new_recording(&mut self) {
@@ -178,7 +203,7 @@ impl App {
         let title = rec.title.clone();
         match rec.stop(&self.cfg.recordings_dir) {
             Ok(path) => {
-                self.source = Source::Memos;
+                self.source = Source::Recordings;
                 self.reload(Some(&path));
                 self.message = Some((format!("saved {title} to {}", paths::tilde(&self.cfg.recordings_dir)), false));
             }
@@ -267,22 +292,26 @@ impl App {
             return self.overlay_key(k);
         }
         match &mut self.screen {
-            Screen::Input if self.source == Source::Memos => {
-                let n = self.memo_count();
+            Screen::Input if self.source != Source::Path => {
+                let tab = self.source;
+                let n = self.shown(tab).len();
+                let sel = &mut self.sel[(tab == Source::Recordings) as usize];
                 match k.code {
                     // Esc quits as on the path tab; q too, unadvertised.
                     KeyCode::Esc | KeyCode::Char('q') => self.quit = true,
                     // ←→ switch source; Tab does too, unadvertised.
-                    KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => self.source = Source::Path,
-                    KeyCode::Down | KeyCode::Char('j') => self.memo_sel = (self.memo_sel + 1).min(n.saturating_sub(1)),
-                    KeyCode::Up | KeyCode::Char('k') => self.memo_sel = self.memo_sel.saturating_sub(1),
-                    KeyCode::Home | KeyCode::Char('g') => self.memo_sel = 0,
-                    KeyCode::End | KeyCode::Char('G') => self.memo_sel = n.saturating_sub(1),
+                    KeyCode::Right | KeyCode::Tab => self.source = tab.step(1),
+                    KeyCode::Left | KeyCode::BackTab => self.source = tab.step(-1),
+                    KeyCode::Down | KeyCode::Char('j') => *sel = (*sel + 1).min(n.saturating_sub(1)),
+                    KeyCode::Up | KeyCode::Char('k') => *sel = sel.saturating_sub(1),
+                    KeyCode::Home | KeyCode::Char('g') => *sel = 0,
+                    KeyCode::End | KeyCode::Char('G') => *sel = n.saturating_sub(1),
                     KeyCode::Char('r') => self.reload(None),
                     KeyCode::Char('n') => self.new_recording(),
                     KeyCode::Char(',') => self.open_settings(),
                     KeyCode::Enter => {
-                        if let Some(memo) = self.memos.items.get(self.memo_sel) {
+                        let i = self.sel[(tab == Source::Recordings) as usize];
+                        if let Some(memo) = self.shown(tab).get(i) {
                             let (path, title) = (memo.path.clone(), memo.title.clone());
                             self.start(path, Some(title));
                         }
@@ -293,7 +322,8 @@ impl App {
             Screen::Input => match k.code {
                 KeyCode::Esc => self.quit = true,
                 // The field has no caret movement, so ←→ are free to switch source.
-                KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => self.source = Source::Memos,
+                KeyCode::Right | KeyCode::Tab => self.source = Source::Path.step(1),
+                KeyCode::Left | KeyCode::BackTab => self.source = Source::Path.step(-1),
                 KeyCode::Enter => self.start(paths::resolve(&self.input.text), None),
                 KeyCode::Char(',') if self.input.text.is_empty() => self.open_settings(),
                 _ => {
@@ -394,7 +424,7 @@ impl App {
                         };
                         if *sel == 1 {
                             self.memos = memos::load(MEMO_LIMIT, &self.cfg.recordings_dir);
-                            self.memo_sel = 0;
+                            self.sel = [0, 0];
                         }
                     } else {
                         *error = Some(format!("no folder at {}", paths::tilde(&dir)));
@@ -408,13 +438,18 @@ impl App {
             },
             Some(Overlay::NewRecording { name, error }) => match k.code {
                 KeyCode::Esc => self.overlay = None,
+                // ←→ and Tab switch between mic only and mic plus computer audio.
+                KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => {
+                    self.cfg.computer_audio = !self.cfg.computer_audio;
+                    let _ = self.cfg.save();
+                }
                 KeyCode::Enter => {
                     let title = name.text.trim().to_string();
                     if title.is_empty() || title.contains('/') || title.starts_with('.') {
                         *error = Some("type a name".into());
                         return;
                     }
-                    match Recording::start(&title, &self.cfg.recordings_dir) {
+                    match Recording::start(&title, &self.cfg.recordings_dir, self.cfg.computer_audio) {
                         Ok(rec) => {
                             self.overlay = None;
                             self.message = None;

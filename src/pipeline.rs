@@ -60,8 +60,13 @@ pub struct Transcript {
     pub title: Option<String>,
     pub duration: f64,
     pub speakers: usize,
+    /// On a call recording, the speaker who is the person at this Mac.
+    pub you: Option<usize>,
     pub turns: Vec<Turn>,
 }
+
+/// The raw speaker id that stands for "you" on a call recording.
+const YOU: usize = usize::MAX;
 
 pub struct Job {
     pub progress: Arc<Mutex<Progress>>,
@@ -224,8 +229,15 @@ fn work(
         cancel.store(true, Ordering::Relaxed);
     }
     let words = asr.join().map_err(|_| anyhow!("parakeet thread panicked"))??;
-    let diar = diar?;
-    Ok(merge(input, duration, &parakeet_words(&words), &segments(&diar)))
+    let mut segs = segments(&diar?);
+    if is_call(input) {
+        let energy = channel_energy(input, tmp, cancel)?;
+        let you = you_speakers(&energy, &segs);
+        for s in segs.iter_mut().filter(|s| you.contains(&s.speaker)) {
+            s.speaker = YOU;
+        }
+    }
+    Ok(merge(input, duration, &parakeet_words(&words), &segs))
 }
 
 /// Each stage marks itself done the moment it finishes, so its bar fills on time.
@@ -316,7 +328,8 @@ pub fn merge(source: &Path, duration: f64, words: &[Word], segs: &[Segment]) -> 
         }
         last_end = w.end;
     }
-    Transcript { source: source.to_path_buf(), title: None, duration, speakers: order.len(), turns }
+    let you = order.iter().position(|s| *s == YOU).map(|i| i + 1);
+    Transcript { source: source.to_path_buf(), title: None, duration, speakers: order.len(), you, turns }
 }
 
 /// `m:ss`, or `h:mm:ss` past an hour.
@@ -329,7 +342,69 @@ pub fn clock(secs: f64) -> String {
     }
 }
 
+/// A recording this app made with the computer's sound (mic left, computer right).
+fn is_call(input: &Path) -> bool {
+    Command::new(tool("ffprobe"))
+        .args(["-v", "error", "-show_entries", "format_tags=comment", "-of", "default=nw=1:nk=1"])
+        .arg(input)
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == crate::recorder::CALL_TAG)
+}
+
+/// Mean square of the left (mic) and right (computer) channels, per tenth of a second.
+fn channel_energy(input: &Path, tmp: &Path, cancel: &Arc<AtomicBool>) -> Result<Vec<(f64, f64)>> {
+    let raw = tmp.join("channels.raw");
+    let mut ff = Command::new(tool("ffmpeg"));
+    ff.args(["-v", "error", "-y", "-i"]).arg(input).args(["-ac", "2", "-ar", "8000", "-f", "s16le"]).arg(&raw);
+    run(ff, &tmp.join("channels.log"), cancel)?;
+    let bytes = std::fs::read(&raw)?;
+    let _ = std::fs::remove_file(&raw);
+    Ok(energy_windows(&bytes, 800))
+}
+
+/// Interleaved stereo s16le into per-window mean squares; `frames` per window.
+fn energy_windows(bytes: &[u8], frames: usize) -> Vec<(f64, f64)> {
+    bytes
+        .chunks(frames * 4)
+        .map(|w| {
+            let (mut l, mut r, mut n) = (0.0f64, 0.0f64, 0.0f64);
+            for f in w.chunks_exact(4) {
+                let a = i16::from_le_bytes([f[0], f[1]]) as f64 / 32768.0;
+                let b = i16::from_le_bytes([f[2], f[3]]) as f64 / 32768.0;
+                l += a * a;
+                r += b * b;
+                n += 1.0;
+            }
+            (l / n.max(1.0), r / n.max(1.0))
+        })
+        .collect()
+}
+
+/// The diarized speakers who are the person at this Mac: much louder on the microphone than on
+/// the computer's sound, which carries only the far end of the call.
+fn you_speakers(energy: &[(f64, f64)], segs: &[Segment]) -> Vec<usize> {
+    let mut sums: std::collections::BTreeMap<usize, (f64, f64)> = Default::default();
+    for s in segs {
+        let (a, b) = ((s.start * 10.0) as usize, ((s.end * 10.0).ceil() as usize).min(energy.len()));
+        let e = sums.entry(s.speaker).or_default();
+        for (l, r) in energy.get(a..b).unwrap_or(&[]) {
+            e.0 += l;
+            e.1 += r;
+        }
+    }
+    sums.into_iter().filter(|(_, (l, r))| 10.0 * ((l + 1e-12) / (r + 1e-12)).log10() > 6.0).map(|(s, _)| s).collect()
+}
+
 impl Transcript {
+    /// "You" for the person at this Mac on a call; the others "Speaker 1", "Speaker 2", ….
+    pub fn label(&self, speaker: usize) -> String {
+        match self.you {
+            Some(y) if y == speaker => "You".into(),
+            Some(y) if y < speaker => format!("Speaker {}", speaker - 1),
+            _ => format!("Speaker {speaker}"),
+        }
+    }
+
     /// What the recording is called: its Voice Memos title, else its file name.
     pub fn name(&self) -> String {
         self.title
@@ -346,7 +421,7 @@ impl Transcript {
             if self.speakers == 1 { "" } else { "s" }
         );
         for t in &self.turns {
-            out.push_str(&format!("**Speaker {}** · {}\n{}\n\n", t.speaker, clock(t.start), t.text));
+            out.push_str(&format!("**{}** · {}\n{}\n\n", self.label(t.speaker), clock(t.start), t.text));
         }
         out
     }
@@ -364,6 +439,28 @@ mod tests {
         let w = parakeet_words(&j);
         assert_eq!(w.iter().map(|w| w.text.as_str()).collect::<Vec<_>>(), ["Hello,", "there"]);
         assert_eq!(w[0].end, 0.2);
+    }
+
+    #[test]
+    fn the_speaker_loud_on_the_mic_is_you() {
+        // Speaker 1 talks into the mic (left); speaker 2 comes from the call (right), with a
+        // little room bleed into the mic.
+        let mut bytes = Vec::new();
+        for i in 0..16000 {
+            let (l, r) = if i < 8000 { (8000i16, 0i16) } else { (500, 8000) };
+            bytes.extend(l.to_le_bytes());
+            bytes.extend(r.to_le_bytes());
+        }
+        let e = energy_windows(&bytes, 800);
+        let segs = [Segment { start: 0.0, end: 1.0, speaker: 1 }, Segment { start: 1.0, end: 2.0, speaker: 2 }];
+        assert_eq!(you_speakers(&e, &segs), vec![1]);
+    }
+
+    #[test]
+    fn you_keeps_the_other_speakers_numbered_from_one() {
+        let t =
+            Transcript { source: PathBuf::new(), title: None, duration: 0.0, speakers: 3, you: Some(2), turns: vec![] };
+        assert_eq!([t.label(1), t.label(2), t.label(3)], ["Speaker 1", "You", "Speaker 2"]);
     }
 
     #[test]

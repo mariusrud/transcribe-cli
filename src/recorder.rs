@@ -13,11 +13,19 @@
 //! with the app. If even the watchdog could not run (power loss), the next start saves the
 //! leftover stream (`pending`).
 //!
+//! With computer audio on (a video call), a helper (`tap/tap.swift`, embedded at build time)
+//! captures everything the Mac plays through a Core Audio process tap, and ffmpeg records a stereo
+//! file: the microphone on the left, the computer on the right. The file is tagged
+//! ([`CALL_TAG`]) so transcription can tell which speaker is the person at this Mac. macOS asks
+//! once, for the terminal app, under Privacy & Security › Screen & System Audio Recording; refused,
+//! the tap delivers silence rather than an error.
+//!
 //! The level meter reads ffmpeg's own RMS measurement, printed every few hundredths of a second.
 //! Long silence is called out because a docked Mac with its lid shut records zeros from the
 //! built-in microphone without any error (the author's notes).
 
 use std::io::{BufRead, BufReader, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -39,11 +47,17 @@ pub fn state_dir() -> PathBuf {
         .join("recording")
 }
 
+/// The `comment` tag on a recording with the microphone left and the computer's sound right.
+pub const CALL_TAG: &str = "transcribe: left microphone, right computer audio";
+
 #[derive(Default)]
 pub struct Level {
-    /// Latest RMS in dBFS; `None` until the first reading.
+    /// Latest microphone RMS in dBFS; `None` until the first reading.
     pub db: Option<f64>,
     pub silent_since: Option<Instant>,
+    /// The same for the computer's sound, when it is recorded.
+    pub sys_db: Option<f64>,
+    pub sys_silent_since: Option<Instant>,
     /// ffmpeg's last few lines that were not level readings, for errors.
     pub log: Vec<String>,
 }
@@ -56,6 +70,8 @@ struct Sidecar {
     /// The app that is recording it; a stream whose app is still running is not a leftover.
     #[serde(default)]
     pid: i32,
+    #[serde(default)]
+    call: bool,
 }
 
 pub struct Recording {
@@ -64,8 +80,76 @@ pub struct Recording {
     pub started: Instant,
     pub level: Arc<Mutex<Level>>,
     pub stream: PathBuf,
+    /// Recording the computer's sound too.
+    pub call: bool,
     child: Child,
     stdin: Option<ChildStdin>,
+    tap: Option<Child>,
+}
+
+/// The embedded system-audio helper, written out beside the state on first use.
+static TAP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/transcribe-tap"));
+
+fn tap_path() -> Result<PathBuf> {
+    if let Some(p) = std::env::var_os("TRANSCRIBE_TAP") {
+        return Ok(PathBuf::from(p));
+    }
+    if TAP.is_empty() {
+        bail!("this build has no computer-audio helper (Xcode command-line tools were missing)");
+    }
+    let path = state_dir().with_file_name("bin").join("transcribe-tap");
+    if std::fs::metadata(&path).map(|m| m.len()).ok() != Some(TAP.len() as u64) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        let tmp = path.with_extension("new");
+        std::fs::write(&tmp, TAP)?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+        std::fs::rename(&tmp, &path)?;
+    }
+    Ok(path)
+}
+
+/// Starts the helper; returns it, the read end of its audio pipe, and its sample rate and channels.
+fn start_tap() -> Result<(Child, OwnedFd, u32, u32)> {
+    let mut fds = [0; 2];
+    // SAFETY: a fresh pipe, both ends owned below and closed on exec unless handed on.
+    unsafe {
+        if libc::pipe(fds.as_mut_ptr()) != 0 {
+            bail!("could not make a pipe");
+        }
+        for fd in fds {
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+    }
+    let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    let mut tap = Command::new(tap_path()?)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(write))
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .context("could not start the computer-audio helper")?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let err = tap.stderr.take().unwrap();
+    std::thread::spawn(move || {
+        for line in BufReader::new(err).lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+    let first = rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
+    let mut f = first.split_whitespace();
+    match (f.next(), f.next().and_then(|r| r.parse().ok()), f.next().and_then(|c| c.parse().ok())) {
+        (Some("FORMAT"), Some(rate), Some(ch)) => Ok((tap, read, rate, ch)),
+        _ => {
+            let _ = tap.kill();
+            let _ = tap.wait();
+            let why = first.trim_start_matches("ERROR ").to_string();
+            bail!(
+                "could not capture computer audio: {}",
+                if why.is_empty() { "the helper did not start" } else { &why }
+            )
+        }
+    }
 }
 
 /// The default input as macOS names it (System Settings › Sound › Input).
@@ -91,7 +175,7 @@ fn unix_now() -> i64 {
 }
 
 impl Recording {
-    pub fn start(title: &str, dest: &Path) -> Result<Recording> {
+    pub fn start(title: &str, dest: &Path, call: bool) -> Result<Recording> {
         let dir = state_dir();
         std::fs::create_dir_all(&dir)?;
         let stream = dir.join(format!("{title}.aac"));
@@ -102,20 +186,58 @@ impl Recording {
         // `TRANSCRIBE_RECORD_INPUT` replaces the microphone with other ffmpeg input arguments (tests).
         let input: Vec<String> = match std::env::var("TRANSCRIBE_RECORD_INPUT") {
             Ok(s) => s.split_whitespace().map(str::to_string).collect(),
-            Err(_) => vec!["-f".into(), "avfoundation".into(), "-i".into(), format!(":{device}")],
+            // By ":default", never by name: ffmpeg reads a name starting with a digit ("4K SlimFit Cam") as an index.
+            Err(_) => vec!["-f".into(), "avfoundation".into(), "-i".into(), ":default".into()],
         };
-        let mut child = Command::new(crate::pipeline::tool("ffmpeg"))
-            .args(["-hide_banner", "-nostats", "-y"])
-            .args(&input)
-            .args([
+        const METER: &str = "asetnsamples=n=2400,astats=metadata=1:reset=1";
+        let mut cmd = Command::new(crate::pipeline::tool("ffmpeg"));
+        cmd.args(["-hide_banner", "-nostats", "-y"]).args(&input);
+        let mut tap = None;
+        if call {
+            let (child, read, rate, ch) = start_tap()?;
+            let fd = read.as_raw_fd();
+            // The helper's audio arrives on ffmpeg's descriptor 3.
+            // SAFETY: dup2 is async-signal-safe; the copy on 3 survives exec.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::dup2(fd, 3) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            cmd.args(["-f", "f32le", "-ar", &rate.to_string(), "-ac", &ch.to_string(), "-i", "pipe:3"]);
+            let sys = if ch >= 2 { "0.5*c0+0.5*c1" } else { "c0" };
+            cmd.args([
+                "-filter_complex",
+                &format!(
+                    "[0:a]pan=mono|c0=c0,aresample=48000[m];[1:a]pan=mono|c0={sys},aresample=48000[s];\
+                     [m][s]join=inputs=2:channel_layout=stereo,{METER},\
+                     ametadata=mode=print:key=lavfi.astats.1.RMS_level,ametadata=mode=print:key=lavfi.astats.2.RMS_level[out]"
+                ),
+                "-map",
+                "[out]",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "96k",
+            ]);
+            // Kept open until ffmpeg has its copy; dropped (closed) here after spawn.
+            tap = Some((child, read));
+        } else {
+            cmd.args([
                 "-af",
-                "asetnsamples=n=2400,astats=metadata=1:reset=1,ametadata=mode=print:key=lavfi.astats.Overall.RMS_level",
+                &format!("{METER},ametadata=mode=print:key=lavfi.astats.Overall.RMS_level"),
                 "-ac",
                 "1",
                 "-c:a",
                 "aac",
                 "-b:a",
                 "64k",
+            ]);
+        }
+        let spawned = cmd
+            .args([
                 // Write each packet as it comes, so a crash loses at most a moment.
                 "-flush_packets",
                 "1",
@@ -128,11 +250,22 @@ impl Recording {
             .stderr(Stdio::piped())
             .process_group(0)
             .spawn()
-            .context("could not start ffmpeg")?;
+            .context("could not start ffmpeg");
+        let tap = tap.map(|(child, _read)| child);
+        let mut child = match spawned {
+            Ok(c) => c,
+            Err(e) => {
+                if let Some(mut t) = tap {
+                    let _ = t.kill();
+                    let _ = t.wait();
+                }
+                return Err(e);
+            }
+        };
         let app = std::process::id() as i32;
         std::fs::write(
             stream.with_extension("json"),
-            serde_json::to_string(&Sidecar { title: title.into(), started: unix_now(), pid: app })?,
+            serde_json::to_string(&Sidecar { title: title.into(), started: unix_now(), pid: app, call })?,
         )?;
         // The watchdog; if it cannot start, the next start still saves the stream.
         if let Ok(me) = std::env::current_exe() {
@@ -155,13 +288,20 @@ impl Recording {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                 let mut g = lv.lock().unwrap();
                 match line.split_once("RMS_level=") {
-                    Some((_, v)) => {
+                    Some((k, v)) => {
                         let db = v.trim().parse::<f64>().unwrap_or(f64::NEG_INFINITY);
-                        g.db = Some(db);
-                        if db < SILENCE_DB {
-                            g.silent_since.get_or_insert_with(Instant::now);
+                        let g = &mut *g;
+                        // Channel 2 is the computer's sound; anything else is the microphone.
+                        let (level, since) = if k.ends_with("astats.2.") {
+                            (&mut g.sys_db, &mut g.sys_silent_since)
                         } else {
-                            g.silent_since = None;
+                            (&mut g.db, &mut g.silent_since)
+                        };
+                        *level = Some(db);
+                        if db < SILENCE_DB {
+                            since.get_or_insert_with(Instant::now);
+                        } else {
+                            *since = None;
                         }
                     }
                     None => {
@@ -175,13 +315,14 @@ impl Recording {
             }
         });
         let stdin = child.stdin.take();
-        Ok(Recording { title: title.into(), device, started: Instant::now(), level, stream, child, stdin })
+        Ok(Recording { title: title.into(), device, started: Instant::now(), level, stream, call, child, stdin, tap })
     }
 
     /// ffmpeg exited on its own: the microphone could not be opened, or was refused.
     pub fn failed(&mut self) -> Option<String> {
         match self.child.try_wait() {
             Ok(Some(_)) => {
+                self.end_tap();
                 let log = self.level.lock().unwrap().log.clone();
                 let detail = log.iter().rev().find(|l| l.to_lowercase().contains("error")).or(log.last());
                 Some(format!(
@@ -202,6 +343,9 @@ impl Recording {
         if let Some(mut s) = self.stdin.take() {
             let _ = s.write_all(b"q");
         }
+        // With two inputs ffmpeg ignores `q`; SIGINT is its other clean stop.
+        // SAFETY: a plain signal to our own child.
+        unsafe { libc::kill(self.child.id() as i32, libc::SIGINT) };
         let deadline = Instant::now() + Duration::from_secs(5);
         while self.child.try_wait()?.is_none() {
             if Instant::now() > deadline {
@@ -211,7 +355,22 @@ impl Recording {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+        self.end_tap();
         finish(&self.stream, &self.title, dest)
+    }
+
+    /// The helper stops by itself once ffmpeg stops reading; this makes sure.
+    fn end_tap(&mut self) {
+        if let Some(mut t) = self.tap.take() {
+            // SAFETY: a plain signal to our own child.
+            unsafe { libc::kill(t.id() as i32, libc::SIGINT) };
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while matches!(t.try_wait(), Ok(None)) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let _ = t.kill();
+            let _ = t.wait();
+        }
     }
 }
 
@@ -307,13 +466,16 @@ fn free_target(dest: &Path, title: &str) -> PathBuf {
 pub fn finish(stream: &Path, title: &str, dest: &Path) -> Result<PathBuf> {
     std::fs::create_dir_all(dest).with_context(|| format!("could not create {}", dest.display()))?;
     let staged = stream.with_extension("m4a");
-    let out = Command::new(crate::pipeline::tool("ffmpeg"))
-        .args(["-v", "error", "-y", "-i"])
-        .arg(stream)
-        .args(["-c", "copy", "-movflags", "+faststart"])
-        .arg(&staged)
-        .output()
-        .context("could not run ffmpeg")?;
+    let call = std::fs::read_to_string(stream.with_extension("json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Sidecar>(&s).ok())
+        .is_some_and(|s| s.call);
+    let mut ff = Command::new(crate::pipeline::tool("ffmpeg"));
+    ff.args(["-v", "error", "-y", "-i"]).arg(stream).args(["-c", "copy", "-movflags", "+faststart"]);
+    if call {
+        ff.args(["-metadata", &format!("comment={CALL_TAG}")]);
+    }
+    let out = ff.arg(&staged).output().context("could not run ffmpeg")?;
     if !out.status.success() {
         let _ = std::fs::remove_file(&staged);
         bail!("could not finish the recording: {}", String::from_utf8_lossy(&out.stderr).trim());

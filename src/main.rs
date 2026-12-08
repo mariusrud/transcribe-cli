@@ -1,6 +1,7 @@
 //! `transcribe` (or `ts`): a small TUI that turns a recording into a speaker-labelled transcript,
 //! entirely on this Mac. Parakeet writes the words, Nemotron 3 Diarization says who spoke.
 
+mod actions;
 mod app;
 mod cli;
 mod config;
@@ -11,13 +12,12 @@ mod pipeline;
 mod recorder;
 mod ui;
 
-use std::io::{IsTerminal, stdout};
+use std::io::IsTerminal;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
-use ratatui::crossterm::cursor::SetCursorStyle;
-use ratatui::crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind};
-use ratatui::crossterm::execute;
+use tui_story::Guard;
+use tui_story::crossterm::event::{self, Event, KeyEventKind};
 
 use app::{App, Screen};
 
@@ -31,15 +31,11 @@ usage: transcribe [AUDIO]      (also: ts)
        ts path NAME|latest           the audio file
        ts live                       what is recording now, and its live transcript
 
-Opens on your recordings (←→: Voice Memos, or type or drop a path);
+Opens on your recordings (Tab or 1 2 3: Voice Memos, or type or drop a path; ? lists every key);
 with AUDIO it starts on that file at once. NAME is a title or a unique part of one. Listing Voice Memos needs
 Full Disk Access for the terminal app (System Settings > Privacy & Security).
 Needs ffmpeg, parakeet-mlx and nemo-speech on PATH.
 Settings: ~/.config/transcribe/config.toml (or press , in the app).";
-
-fn leave_modes() {
-    let _ = execute!(stdout(), DisableBracketedPaste, SetCursorStyle::DefaultUserShape);
-}
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -72,29 +68,21 @@ fn main() -> Result<()> {
         app.start(paths::resolve(&args.join(" ")), None);
     }
 
-    let mut terminal = ratatui::init();
-    let _ = execute!(stdout(), EnableBracketedPaste, SetCursorStyle::SteadyBar);
-    let hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        leave_modes();
-        hook(info);
-    }));
-    let result = (|| -> Result<()> {
-        while !app.quit {
-            app.tick();
-            terminal.draw(|f| ui::draw(f, &mut app))?;
-            let wait = if matches!(app.screen, Screen::Working { .. } | Screen::Recording(_)) { 50 } else { 250 };
-            if event::poll(Duration::from_millis(wait))? {
-                match event::read()? {
-                    Event::Key(k) if k.kind == KeyEventKind::Press => app.key(k),
-                    Event::Paste(s) => app.paste(&s),
-                    _ => {}
-                }
+    // tui-story's guard: raw mode, bracketed paste, the bar cursor in fields; dropping it (or a
+    // panic) restores the terminal.
+    let (guard, mut terminal) = Guard::enter()?;
+    while !app.quit {
+        app.tick();
+        guard.typing(app.typing())?;
+        terminal.draw(|f| ui::draw(f, &mut app))?;
+        let wait = if matches!(app.screen, Screen::Working { .. } | Screen::Recording(_)) { 50 } else { 250 };
+        if event::poll(Duration::from_millis(wait))? {
+            match event::read()? {
+                Event::Key(k) if k.kind != KeyEventKind::Release => app.key(k),
+                Event::Paste(s) => app.paste(&s),
+                _ => {}
             }
         }
-        Ok(())
-    })();
-    leave_modes();
-    ratatui::restore();
-    result
+    }
+    Ok(())
 }

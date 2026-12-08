@@ -5,42 +5,20 @@ use std::path::{Path, PathBuf};
 
 use crate::config::home;
 
-/// A path as typed, pasted or dropped: surrounding quotes, `file://`, backslash escapes
-/// (`W\ Main\ St.m4a`, as Terminal and iTerm drop it) and a leading `~` are all undone.
+/// A path as typed, pasted or dropped, read through tui-story's pasteboard codec: quotes,
+/// `file://`, backslash escapes (`W\ Main\ St.m4a`,as Terminal and iTerm drop it) and a leading `~`.
+/// The first path when the text holds several.
 pub fn resolve(raw: &str) -> PathBuf {
-    let mut s = raw.trim().trim_end_matches(['\r', '\n']).trim().to_string();
-    for q in ['\'', '"'] {
-        if s.len() >= 2 && s.starts_with(q) && s.ends_with(q) {
-            s = s[1..s.len() - 1].to_string();
-        }
-    }
-    if let Some(rest) = s.strip_prefix("file://") {
-        s = rest.replace("%20", " ");
-    }
-    let mut out = String::new();
-    let mut chars = s.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            if let Some(n) = chars.next() {
-                out.push(n);
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    if out == "~" {
-        return home();
-    }
-    if let Some(rest) = out.strip_prefix("~/") {
-        return home().join(rest);
-    }
-    PathBuf::from(out)
+    tui_story::paths::read(raw, &home()).into_iter().next().unwrap_or_default()
 }
 
-/// Moves a file to the Trash (`~/.Trash`), under a free name, so a deletion can be undone.
-pub fn trash(p: &Path) -> anyhow::Result<()> {
-    // `TRANSCRIBE_TRASH` stands in for the Trash in tests.
-    let bin = std::env::var_os("TRANSCRIBE_TRASH").map(PathBuf::from).unwrap_or_else(|| home().join(".Trash"));
+/// The Trash (`~/.Trash`); `TRANSCRIBE_TRASH` stands in for it in tests.
+pub fn trash_dir() -> PathBuf {
+    std::env::var_os("TRANSCRIBE_TRASH").map(PathBuf::from).unwrap_or_else(|| home().join(".Trash"))
+}
+
+/// Moves a file into the Trash folder `bin`, under a free name, so a deletion can be undone.
+pub fn trash(p: &Path, bin: &Path) -> anyhow::Result<()> {
     let name = p.file_name().ok_or_else(|| anyhow::anyhow!("not a file"))?.to_string_lossy().to_string();
     let (stem, ext) = match name.rsplit_once('.') {
         Some((s, e)) => (s.to_string(), format!(".{e}")),
@@ -105,6 +83,28 @@ pub fn save_target(dir: &Path, name: &str) -> PathBuf {
     if Path::new(name).extension().is_some() { dir.join(name) } else { dir.join(format!("{name}.md")) }
 }
 
+/// Renames a recording in its folder to `name`, keeping its extension (and so its date and the
+/// transcript inside it). Returns the new path.
+pub fn rename_recording(p: &Path, name: &str) -> Result<PathBuf, String> {
+    let name = name.trim();
+    if name.is_empty() || name.contains('/') || name.starts_with('.') {
+        return Err(format!("{name:?} cannot be a recording's name"));
+    }
+    let ext = p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    let target = p.with_file_name(format!("{name}{ext}"));
+    if target == p {
+        return Ok(target);
+    }
+    if target.exists() {
+        return Err(format!("{} already exists", tilde(&target)));
+    }
+    if !p.is_file() {
+        return Err("only in iCloud: open it once to download it, then rename it".into());
+    }
+    std::fs::rename(p, &target).map_err(|e| format!("could not rename it: {e}"))?;
+    Ok(target)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,6 +138,35 @@ mod tests {
         std::fs::write(d.path().join("Recording-0001.m4a"), "").unwrap();
         std::fs::write(d.path().join(".Recording-0002.m4a.icloud"), "").unwrap();
         assert_eq!(next_numbered(&[d.path()], "Recording"), "Recording-0003");
+    }
+
+    #[test]
+    fn a_recording_renames_in_its_folder_keeping_its_extension() {
+        let d = tempfile::tempdir().unwrap();
+        let old = d.path().join("Recording-0001.m4a");
+        std::fs::write(&old, "audio").unwrap();
+        std::fs::write(d.path().join("Taken.m4a"), "").unwrap();
+        assert!(rename_recording(&old, "Taken").unwrap_err().contains("already exists"));
+        assert!(rename_recording(&old, "a/b").is_err());
+        assert!(rename_recording(&old, ".hidden").is_err());
+        assert!(rename_recording(&old, "  ").is_err());
+        let new = rename_recording(&old, "Standup").unwrap();
+        assert_eq!(new, d.path().join("Standup.m4a"));
+        assert!(!old.exists());
+        assert_eq!(std::fs::read_to_string(new).unwrap(), "audio");
+    }
+
+    #[test]
+    fn trash_keeps_both_when_the_name_is_taken() {
+        let d = tempfile::tempdir().unwrap();
+        let bin = d.path().join("Trash");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::write(bin.join("a.m4a"), "old").unwrap();
+        let f = d.path().join("a.m4a");
+        std::fs::write(&f, "new").unwrap();
+        trash(&f, &bin).unwrap();
+        assert!(!f.exists());
+        assert_eq!(std::fs::read_to_string(bin.join("a 2.m4a")).unwrap(), "new");
     }
 
     #[test]

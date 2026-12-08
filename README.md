@@ -5,7 +5,7 @@ Parakeet (`parakeet-mlx`) writes the words, Nemotron 3 Diarization (`nemo-speech
 
     transcribe [AUDIO]     # or: ts
 
-Three tabs, ← → between them: **Recordings** (the app's own, in iCloud Drive › Recordings by
+Three tabs, Tab or 1 2 3 between them: **Recordings** (the app's own, in iCloud Drive › Recordings by
 default, so they sync), **Voice Memos**, and **File path** (type or drop a file).
 
 `n` records. Choose **Mic only** for a room, or **Mic + computer audio** for a video call: the
@@ -23,11 +23,13 @@ diarizer could not tell three people apart), and the full pass at the end replac
 
 Stopping a recording transcribes it straight away, and the transcript is attached to the
 recording itself (an `.m4a` metadata entry; the audio is copied untouched), as Voice Memos does
-with its own. The list marks those with ✎ and Enter opens them without running the models again;
-`t` on the transcript page redoes it, `s` exports a `.md`, `x` moves the recording to the Trash, `c` copies the transcript and `C` the recording's path.
+with its own. The list marks those with ✎ and `l` (or →) opens them without running the models again;
+Enter opens a menu of what you can do with a recording. `N` transcribes again, `s` exports a `.md`, `r` renames,
+`D` moves the recording to the Trash, `c` copies the transcript and `C` the recording's path; `?` lists every key.
+The keys follow the shared terminal keymap (tui-story).
 Files outside the recordings folder are never modified.
 
-However the app ends mid-recording (Esc, Ctrl-C, a crash, a kill, a closed terminal), the
+However the app ends mid-recording (q, Ctrl-C, a crash, a kill, a closed terminal), the
 recording stops and is saved where it stopped; a recording in progress lives in
 `~/.local/state/transcribe/recording/` until then.
 

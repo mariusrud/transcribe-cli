@@ -1,18 +1,24 @@
 //! Drawing. The look follows atlas-cli: named ANSI colours only, so the terminal's own palette
-//! decides it; dim borders, a cyan accent, reverse video for selection, the background never
-//! painted.
+//! decides it; dim borders, a cyan accent, the background never painted but for a selection. The
+//! overlays, the key bar and help are tui-story's default drawings in its default theme.
 
 use std::time::Instant;
 
-use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Position, Rect};
-use ratatui::style::{Color, Modifier, Style, Stylize};
-use ratatui::symbols;
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, LineGauge, Paragraph, Wrap};
+use tui_story::Field;
+use tui_story::Theme;
+use tui_story::draw::{frame, popup};
+use tui_story::keybar::{self, Hint};
+use tui_story::ratatui::Frame;
+use tui_story::ratatui::layout::{Constraint, Layout, Margin, Position, Rect};
+use tui_story::ratatui::style::{Color, Modifier, Style, Stylize};
+use tui_story::ratatui::symbols;
+use tui_story::ratatui::text::{Line, Span};
+use tui_story::ratatui::widgets::{Block, Borders, LineGauge, Paragraph, Wrap};
+use tui_story::{dialog, help, list, menu};
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{App, Field, Overlay, Screen, Source};
+use crate::actions::{ACTIONS, Action, help_sections};
+use crate::app::{App, Overlay, Screen, Source};
 use crate::config::Config;
 use crate::memos::{self, VoiceMemos};
 use crate::paths::tilde;
@@ -36,18 +42,8 @@ const SPEAKERS: [Color; 8] = [
     Color::LightMagenta,
 ];
 
-fn sel() -> Style {
-    Style::new().add_modifier(Modifier::REVERSED)
-}
-
 fn dim_block(title: String) -> Block<'static> {
     Block::new().borders(Borders::ALL).title(title).border_style(Style::new().fg(DIM))
-}
-
-/// A box `w`×`h` centred in `area`, clipped to it.
-fn centred(area: Rect, w: u16, h: u16) -> Rect {
-    let (w, h) = (w.min(area.width), h.min(area.height));
-    Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 2, width: w, height: h }
 }
 
 /// Left text and right text on one line, the right one flush to the edge (atlas-cli `row_line`).
@@ -75,94 +71,149 @@ fn truncate(s: &str, w: usize) -> String {
     out
 }
 
-/// A text field after the prompt: a fresh (prefilled) value shows selected. Returns the line and
-/// the caret's column. Long values show their end, where typing happens.
-fn field_line(f: &Field, width: u16) -> (Line<'static>, u16) {
-    let room = (width as usize).saturating_sub(PROMPT.width() + 1);
-    let mut shown = f.text.clone();
-    while shown.width() > room {
-        shown.remove(0);
+/// A tui-story field after the prompt, its selection in the theme's selected style. Returns the
+/// line and the caret's column.
+fn field_line(f: &Field, width: u16, theme: &Theme) -> (Line<'static>, u16) {
+    let v = f.view((width as usize).saturating_sub(PROMPT.width() + 1));
+    let mut spans = vec![Span::styled(PROMPT, Style::new().fg(ACCENT))];
+    let mut col = 0;
+    for c in v.text.chars() {
+        let w = c.to_string().width();
+        let on = v.selected.as_ref().is_some_and(|s| s.contains(&col));
+        spans.push(Span::styled(c.to_string(), if on { theme.selected } else { theme.text }));
+        col += w;
     }
-    let text = if f.fresh { Span::styled(shown.clone(), sel()) } else { Span::raw(shown.clone()) };
-    (Line::from(vec![Span::styled(PROMPT, Style::new().fg(ACCENT)), text]), (PROMPT.width() + shown.width()) as u16)
+    (Line::from(spans), (PROMPT.width() + v.cursor) as u16)
 }
 
 pub fn draw(f: &mut Frame, app: &mut App) {
-    let [main, status] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(f.area());
-    let mut cursor = match &app.screen {
-        Screen::Input => draw_input(f, app, main),
-        Screen::Working { .. } => {
-            draw_working(f, app, main);
-            None
+    let theme = Theme::default();
+    let [main, status, bar] =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(1), Constraint::Length(app.keybar.height())])
+            .areas(f.area());
+    let mut cursor = None;
+    match &app.screen {
+        Screen::Input => cursor = draw_input(f, app, main),
+        Screen::Working { .. } => draw_working(f, app, main),
+        Screen::Doc { .. } => draw_doc(f, app, main),
+        Screen::Recording(rec) => draw_recording(f, rec, main),
+    }
+    draw_status(f, app, status, &theme);
+    // The overlay comes out while it draws, so help and the menu can ask the app what is live.
+    let mut overlay = app.overlay.take();
+    match &mut overlay {
+        Some(Overlay::Help(h)) => {
+            help::draw_with(f, main, h, ACTIONS, &help_sections(), |a| app.live(a), &theme);
         }
-        Screen::Doc { .. } => {
-            draw_doc(f, app, main);
-            None
+        Some(Overlay::Menu(m)) => {
+            menu::draw(f, main, m, ACTIONS, &theme);
         }
-        Screen::Recording(rec) => {
-            draw_recording(f, rec, main);
-            None
+        Some(Overlay::Delete { confirm, .. }) => {
+            dialog::draw_confirm(f, main, confirm, &theme);
         }
-    };
-    draw_status(f, app, status);
-    match &app.overlay {
-        Some(Overlay::Save { name, error }) => cursor = draw_save(f, &app.cfg, name, error, main),
-        Some(Overlay::Delete { path, error }) => draw_delete(f, path, error, main),
-        Some(Overlay::Settings { sel, editing, error }) => {
-            cursor = draw_settings(f, &app.cfg, *sel, editing, error, main)
+        Some(Overlay::Save(p) | Overlay::Rename { prompt: p, .. }) => {
+            cursor = Some(dialog::draw_prompt(f, main, p, &theme));
         }
-        Some(Overlay::NewRecording { name, error }) => cursor = draw_new_recording(f, &app.cfg, name, error, main),
+        Some(Overlay::Settings { list, editing }) => {
+            cursor = draw_settings(f, &app.cfg, &app.config_path, list, editing, main, &theme)
+        }
+        Some(Overlay::NewRecording { name }) => cursor = draw_new_recording(f, &app.cfg, name, main, &theme),
         None => {}
+    }
+    let hints = hints(app, overlay.as_ref());
+    app.overlay = overlay;
+    if app.keybar.shown() {
+        keybar::draw(f, bar, &hints, &theme);
     }
     if let Some(p) = cursor {
         f.set_cursor_position(p);
     }
 }
 
-/// The two sources as tabs; the active one reads as a chip.
+/// The key bar for where you are: the table's keys on a screen, a dialog's own keys in one.
+fn hints(app: &App, overlay: Option<&Overlay>) -> Vec<Hint> {
+    use Action::*;
+    let raw = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, w)| Hint::raw(*k, *w)).collect();
+    match overlay {
+        Some(Overlay::Help(_)) => return raw(&[("j k", "scroll"), ("?", "close")]),
+        Some(Overlay::Menu(_)) => return raw(&[("Enter", "choose"), ("Esc", "close")]),
+        Some(Overlay::Delete { .. }) => return raw(&[("← →", "choose"), ("Enter", "answer"), ("Esc", "cancel")]),
+        Some(Overlay::Save(_)) => return raw(&[("Enter", "save"), ("Esc", "cancel")]),
+        Some(Overlay::Rename { .. }) => return raw(&[("Enter", "rename"), ("Esc", "cancel")]),
+        Some(Overlay::Settings { editing: Some(_), .. }) => {
+            return raw(&[("Enter", "set"), ("type or drop", "a folder"), ("Esc", "back")]);
+        }
+        Some(Overlay::Settings { .. }) => return raw(&[("Enter", "change"), ("Esc", "close")]),
+        Some(Overlay::NewRecording { .. }) => {
+            return raw(&[("Enter", "record"), ("Tab", "mic / computer audio"), ("Esc", "cancel")]);
+        }
+        None => {}
+    }
+    let wanted: &[(Action, &str)] = match &app.screen {
+        Screen::Input if app.source == Source::Path => {
+            return raw(&[("Enter", "transcribe"), ("Tab", "tabs"), ("Esc", "clear"), ("Ctrl-Q", "quit")]);
+        }
+        Screen::Input => &[
+            (Open, "open"),
+            (Menu, "menu"),
+            (New, "record"),
+            (Again, "transcribe"),
+            (Next, "tabs"),
+            (Settings, "settings"),
+            (Quit, "quit"),
+        ],
+        Screen::Doc { .. } => &[
+            (Back, "list"),
+            (Next, "next"),
+            (Copy, "copy"),
+            (Save, "save"),
+            (Again, "again"),
+            (Menu, "menu"),
+            (Quit, "quit"),
+        ],
+        Screen::Working { .. } => &[(Cancel, "cancel"), (Quit, "quit")],
+        Screen::Recording(_) => &[(Save, "stop, save and transcribe"), (Quit, "save and quit")],
+    };
+    keybar::hints(ACTIONS, |a| app.live(a), wanted)
+}
+
+/// The sources as tabs; the active one reads as a chip.
 fn tabs(active: Source) -> Line<'static> {
-    let tab = |label: &'static str, on: bool| {
+    let tab = |label: String, on: bool| {
         if on {
-            Span::styled(
-                format!(" {label} "),
-                Style::new().fg(ACCENT).add_modifier(Modifier::REVERSED | Modifier::BOLD),
-            )
+            Span::styled(label, Style::new().fg(ACCENT).add_modifier(Modifier::REVERSED | Modifier::BOLD))
         } else {
-            Span::styled(format!(" {label} "), Style::new().fg(DIM))
+            Span::styled(label, Style::new().fg(DIM))
         }
     };
     let mut spans = vec![Span::raw(" ")];
-    for (label, s) in [("Recordings", Source::Recordings), ("Voice Memos", Source::Memos), ("File path", Source::Path)]
+    for (i, (label, s)) in
+        [("Recordings", Source::Recordings), ("Voice Memos", Source::Memos), ("File path", Source::Path)]
+            .into_iter()
+            .enumerate()
     {
-        spans.push(tab(label, active == s));
+        spans.push(tab(format!(" {} {label} ", i + 1), active == s));
         spans.push(Span::raw(" "));
     }
     Line::from(spans)
 }
 
-fn draw_input(f: &mut Frame, app: &App, area: Rect) -> Option<Position> {
-    let r = centred(area, 80, 20);
+fn draw_input(f: &mut Frame, app: &mut App, area: Rect) -> Option<Position> {
+    let r = tui_story::draw::popup(area, 80, 20);
     let block = dim_block(" transcribe ".into()).title_style(Style::new().fg(ACCENT).bold());
     let inner = block.inner(r);
     f.render_widget(block, r);
-    let [top, _, body, keys] =
-        Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(1), Constraint::Length(1)])
-            .areas(inner);
+    let [top, _, body] =
+        Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)]).areas(inner);
     f.render_widget(Paragraph::new(tabs(app.source)), top);
     let body = Rect { x: body.x + 1, width: body.width.saturating_sub(2), ..body };
-    let (cursor, help) = match app.source {
-        Source::Recordings => {
+    match app.source {
+        Source::Recordings | Source::Memos => {
             draw_memos(f, app, body);
-            (None, " ↑↓ choose · Enter open · n record · ←→ tabs · , settings · Esc quit")
+            None
         }
-        Source::Memos => {
-            draw_memos(f, app, body);
-            (None, " ↑↓ choose · Enter transcribe · n record · ←→ tabs · , settings · Esc quit")
-        }
-        Source::Path => (draw_path(f, app, body), " ←→ tabs · Enter transcribe · , settings · Esc quit"),
-    };
-    f.render_widget(Paragraph::new(help.fg(DIM)), keys);
-    cursor
+        Source::Path => draw_path(f, app, body),
+    }
 }
 
 fn blocked_lines(app: &App) -> Vec<Line<'static>> {
@@ -193,10 +244,11 @@ fn blocked_lines(app: &App) -> Vec<Line<'static>> {
     lines
 }
 
-fn draw_memos(f: &mut Frame, app: &App, area: Rect) {
+fn draw_memos(f: &mut Frame, app: &mut App, area: Rect) {
     let tab = app.source;
+    let sel = app.selected();
+    app.page = area.height as usize;
     let list = app.shown(tab);
-    let sel = app.sel[(tab == Source::Recordings) as usize];
     if list.is_empty() {
         let mut lines = match (tab, &app.memos.voice_memos) {
             (Source::Memos, VoiceMemos::Blocked) => blocked_lines(app),
@@ -231,10 +283,10 @@ fn draw_memos(f: &mut Frame, app: &App, area: Rect) {
         })
         .collect();
     f.render_widget(Paragraph::new(lines), area);
-    // The selection is the whole row in reverse video, columns included.
+    // The selection is the whole row, columns included, in the theme's selected style.
     if let Some(row) = sel.checked_sub(first).filter(|r| *r < rows) {
         let r = Rect { y: area.y + row as u16, height: 1, ..area };
-        f.buffer_mut().set_style(r, Style::new().fg(Color::Reset).add_modifier(Modifier::REVERSED));
+        f.buffer_mut().set_style(r, Theme::default().selected);
     }
 }
 
@@ -263,13 +315,13 @@ fn draw_recording(f: &mut Frame, rec: &Recording, area: Rect) {
     let lv = rec.level.lock().unwrap();
     // With a live transcript the box grows to show its last lines.
     let live_rows: u16 = if rec.live.is_some() { (area.height.saturating_sub(17)).clamp(4, 14) } else { 0 };
-    let r = centred(area, 76, if rec.call { 15 } else { 13 } + live_rows);
+    let r = popup(area, 76, if rec.call { 15 } else { 13 } + live_rows);
     let block = Block::new()
         .borders(Borders::ALL)
         .title(format!(" ● recording · {} ", rec.title))
         .title_style(Style::new().fg(ERROR).bold())
         .border_style(Style::new().fg(ERROR));
-    let inner = block.inner(r).inner(ratatui::layout::Margin { horizontal: 1, vertical: 0 });
+    let inner = block.inner(r).inner(Margin { horizontal: 1, vertical: 0 });
     f.render_widget(block, r);
     let rows: Vec<Rect> = Layout::vertical([Constraint::Length(1); 12]).split(inner).to_vec();
     let el = rec.started.elapsed().as_secs_f64();
@@ -308,7 +360,7 @@ fn draw_recording(f: &mut Frame, rec: &Recording, area: Rect) {
     }
     if let Some(live) = &rec.live {
         let g = live.text.lock().unwrap();
-        let area = Rect { y: inner.y + inner.height.saturating_sub(live_rows + 2), height: live_rows, ..inner };
+        let area = Rect { y: inner.y + inner.height.saturating_sub(live_rows + 1), height: live_rows, ..inner };
         let mut head: Vec<Line> = vec![Line::from("Live transcript".fg(DIM).bold())];
         if let Some(e) = &g.error {
             head.push(Line::from(e.clone().fg(ERROR)));
@@ -331,17 +383,15 @@ fn draw_recording(f: &mut Frame, rec: &Recording, area: Rect) {
             Rect { y: area.y + hh, height: room, ..area },
         );
     }
-    let foot = Rect { y: inner.y + inner.height.saturating_sub(1), height: 1, ..inner };
-    f.render_widget(Paragraph::new("Enter stop, save and transcribe".fg(DIM)), foot);
 }
 
 fn draw_path(f: &mut Frame, app: &App, area: Rect) -> Option<Position> {
     let [hint, field, check] = Layout::vertical([Constraint::Length(1); 3]).areas(area);
     f.render_widget(Paragraph::new("Drop an audio file here, or type its path.".fg(DIM)), hint);
-    let (line, col) = field_line(&app.input, field.width);
+    let (line, col) = field_line(&app.input, field.width, &Theme::default());
     f.render_widget(Paragraph::new(line), field);
-    let p = crate::paths::resolve(&app.input.text);
-    let status = if app.input.text.trim().is_empty() {
+    let p = app.input_path();
+    let status = if app.input.as_str().trim().is_empty() {
         Span::raw("")
     } else if p.is_file() {
         let mb = std::fs::metadata(&p).map(|m| m.len() as f64 / 1e6).unwrap_or(0.0);
@@ -383,19 +433,17 @@ fn stage_rows(f: &mut Frame, label: &str, s: &Stage, area: Rect) {
 fn draw_working(f: &mut Frame, app: &App, area: Rect) {
     let Screen::Working { job, file, title } = &app.screen else { return };
     let p = job.progress.lock().unwrap().clone();
-    let r = centred(area, 76, 11);
+    let r = popup(area, 76, 9);
     let name = title.clone().unwrap_or_else(|| file.file_name().unwrap_or_default().to_string_lossy().to_string());
     let block = dim_block(format!(" {name} ")).title_style(Style::new().fg(ACCENT).bold());
-    let inner = block.inner(r).inner(ratatui::layout::Margin { horizontal: 1, vertical: 0 });
+    let inner = block.inner(r).inner(Margin { horizontal: 1, vertical: 0 });
     f.render_widget(block, r);
-    let [meta, _, asr, _, diar, _, keys] = Layout::vertical([
+    let [meta, _, asr, _, diar] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(2),
         Constraint::Length(1),
         Constraint::Length(2),
-        Constraint::Length(1),
-        Constraint::Length(1),
     ])
     .areas(inner);
     let m = if p.duration > 0.0 {
@@ -410,7 +458,6 @@ fn draw_working(f: &mut Frame, app: &App, area: Rect) {
         stage_rows(f, "Transcribing · Parakeet", &p.asr, asr);
         stage_rows(f, "Speakers · Nemotron", &p.diar, diar);
     }
-    f.render_widget(Paragraph::new("Esc cancel".fg(DIM)), keys);
 }
 
 fn draw_doc(f: &mut Frame, app: &mut App, area: Rect) {
@@ -455,88 +502,24 @@ fn draw_doc(f: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
-fn draw_status(f: &mut Frame, app: &App, area: Rect) {
+/// The app's chip, where transcripts save, and the status message.
+fn draw_status(f: &mut Frame, app: &App, area: Rect, theme: &Theme) {
     let mut spans = vec![
         Span::styled(" TRANSCRIBE ", Style::new().fg(ACCENT).add_modifier(Modifier::REVERSED | Modifier::BOLD)),
         Span::styled(format!(" saves to {} ", tilde(&app.cfg.save_dir)), Style::new().fg(DIM)),
     ];
-    if let Some((m, err)) = &app.message {
-        spans.push(Span::styled(format!("· {m} "), Style::new().fg(if *err { ERROR } else { DONE })));
-    }
-    let keys = match (&app.screen, app.overlay.is_some()) {
-        (_, true) => "",
-        (Screen::Doc { .. }, _) => {
-            "↑↓/jk scroll  space page  g/G ends  ←→ next  s save  c copy  t redo  x delete  n new  q quit "
-        }
-        _ => "",
-    };
-    let left_w: usize = spans.iter().map(|s| s.content.width()).sum();
-    let room = (area.width as usize).saturating_sub(left_w);
-    if keys.width() < room {
-        spans.push(Span::raw(" ".repeat(room - keys.width())));
-        spans.push(Span::styled(keys, Style::new().fg(DIM)));
+    if app.status.message().is_some() {
+        spans.push(Span::styled("· ", Style::new().fg(DIM)));
+        spans.extend(app.status.line(theme).spans);
     }
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn draw_delete(f: &mut Frame, path: &std::path::Path, error: &Option<String>, area: Rect) {
-    let r = centred(area, 64, 7);
-    f.render_widget(Clear, r);
-    let block = Block::new().borders(Borders::ALL).title(" delete recording ").border_style(Style::new().fg(ERROR));
-    let inner = block.inner(r).inner(ratatui::layout::Margin { horizontal: 1, vertical: 0 });
-    f.render_widget(block, r);
-    let [what, from, _, _, help] = Layout::vertical([Constraint::Length(1); 5]).areas(inner);
-    let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
-    f.render_widget(Paragraph::new(Line::from(vec!["Move ".into(), name.bold(), " to the Trash?".into()])), what);
-    let dir = path.parent().map(tilde).unwrap_or_default();
-    f.render_widget(Paragraph::new(format!("from {dir}").fg(DIM)), from);
-    let msg = error.clone().unwrap_or_else(|| "Enter or y move to Trash · Esc keep".into());
-    f.render_widget(Paragraph::new(msg.fg(if error.is_some() { ERROR } else { DIM })), help);
-}
-
-fn draw_save(f: &mut Frame, cfg: &Config, name: &Field, error: &Option<String>, area: Rect) -> Option<Position> {
-    let into = format!("into {}", tilde(&cfg.save_dir));
-    draw_name(f, " save transcript ", &into, name, error, "Enter save · type to rename · Esc cancel", area)
-}
-
-/// A small dialog around one name field.
-fn draw_name(
-    f: &mut Frame,
-    title: &str,
-    note: &str,
-    name: &Field,
-    error: &Option<String>,
-    help: &str,
-    area: Rect,
-) -> Option<Position> {
-    let r = centred(area, 64, 7);
-    f.render_widget(Clear, r);
-    let block = Block::new().borders(Borders::ALL).title(title.to_string()).border_style(Style::new().fg(ACCENT));
-    let inner = block.inner(r).inner(ratatui::layout::Margin { horizontal: 1, vertical: 0 });
-    f.render_widget(block, r);
-    let [folder, _, field, _, help_row] = Layout::vertical([Constraint::Length(1); 5]).areas(inner);
-    f.render_widget(Paragraph::new(note.to_string().fg(DIM)), folder);
-    let (line, col) = field_line(name, field.width);
-    f.render_widget(Paragraph::new(line), field);
-    let msg = error.clone().unwrap_or_else(|| help.to_string());
-    f.render_widget(Paragraph::new(msg.fg(if error.is_some() { ERROR } else { DIM })), help_row);
-    Some(Position::new(field.x + col, field.y))
-}
-
-/// The name box plus the choice of what to record.
-fn draw_new_recording(
-    f: &mut Frame,
-    cfg: &Config,
-    name: &Field,
-    error: &Option<String>,
-    area: Rect,
-) -> Option<Position> {
-    let r = centred(area, 64, 9);
-    f.render_widget(Clear, r);
-    let block = Block::new().borders(Borders::ALL).title(" new recording ").border_style(Style::new().fg(ACCENT));
-    let inner = block.inner(r).inner(ratatui::layout::Margin { horizontal: 1, vertical: 0 });
-    f.render_widget(block, r);
-    let [mode, note, _, field, _, _, help_row] = Layout::vertical([Constraint::Length(1); 7]).areas(inner);
+/// The new-recording box: what to record, and its name.
+fn draw_new_recording(f: &mut Frame, cfg: &Config, name: &Field, area: Rect, theme: &Theme) -> Option<Position> {
+    let r = popup(area, 64, 7);
+    let inner = frame(f, r, "New recording", theme).inner(Margin { horizontal: 1, vertical: 0 });
+    let [mode, note, _, field] = Layout::vertical([Constraint::Length(1); 4]).areas(inner);
     let choice = |label: &'static str, on: bool| {
         if on {
             Span::styled(
@@ -558,63 +541,56 @@ fn draw_new_recording(
     );
     let what = if call { "for calls: you left, the call right" } else { "for the room" };
     f.render_widget(Paragraph::new(format!("{what} · into {}", tilde(&cfg.recordings_dir)).fg(DIM)), note);
-    let (line, col) = field_line(name, field.width);
+    let (line, col) = field_line(name, field.width, theme);
     f.render_widget(Paragraph::new(line), field);
-    let msg = error.clone().unwrap_or_else(|| "Enter record · ←→ mic / computer audio · Esc cancel".into());
-    f.render_widget(Paragraph::new(msg.fg(if error.is_some() { ERROR } else { DIM })), help_row);
     Some(Position::new(field.x + col, field.y))
 }
 
 fn draw_settings(
     f: &mut Frame,
     cfg: &Config,
-    sel: usize,
+    kept: &std::path::Path,
+    sel: &mut tui_story::list::List,
     editing: &Option<Field>,
-    error: &Option<String>,
     area: Rect,
+    theme: &Theme,
 ) -> Option<Position> {
-    let r = centred(area, 72, 9);
-    f.render_widget(Clear, r);
-    let block = Block::new().borders(Borders::ALL).title(" settings ").border_style(Style::new().fg(ACCENT));
-    let inner = block.inner(r).inner(ratatui::layout::Margin { horizontal: 1, vertical: 0 });
-    f.render_widget(block, r);
-    let [row0, row1, _, field, _, path, help] = Layout::vertical([Constraint::Length(1); 7]).areas(inner);
-    let rows = [("Transcripts folder", &cfg.save_dir, row0), ("Recordings folder", &cfg.recordings_dir, row1)];
-    for (i, (label, dir, row)) in rows.iter().enumerate() {
-        // A folder keeps its end (the part that tells folders apart) when it has to shorten.
-        let room = (row.width as usize).saturating_sub(label.width() + EDIT_HINT.width() + 2);
-        let mut folder = tilde(dir);
-        if folder.width() > room {
-            while folder.width() + 1 > room && !folder.is_empty() {
-                folder.remove(0);
+    let r = popup(area, 72, 7);
+    let inner = frame(f, r, "Settings", theme).inner(Margin { horizontal: 1, vertical: 0 });
+    let [rows, _, field, path] =
+        Layout::vertical([Constraint::Length(2), Constraint::Length(1), Constraint::Length(1), Constraint::Length(1)])
+            .areas(inner);
+    let lines: Vec<Line> = [("Transcripts folder", &cfg.save_dir), ("Recordings folder", &cfg.recordings_dir)]
+        .iter()
+        .map(|(label, dir)| {
+            // A folder keeps its end (the part that tells folders apart) when it has to shorten.
+            let room = (rows.width as usize).saturating_sub(label.width() + EDIT_HINT.width() + 2);
+            let mut folder = tilde(dir);
+            if folder.width() > room {
+                while folder.width() + 1 > room && !folder.is_empty() {
+                    folder.remove(0);
+                }
+                folder.insert(0, '…');
             }
-            folder.insert(0, '…');
-        }
-        let line = row_line(
-            label.to_string(),
-            format!("{folder}{EDIT_HINT}"),
-            row.width,
-            Style::new(),
-            Style::new().fg(ACCENT),
-        );
-        f.render_widget(Paragraph::new(line), *row);
-        if i == sel {
-            f.buffer_mut().set_style(*row, Style::new().add_modifier(Modifier::REVERSED));
-        }
-    }
-    let mut cursor = None;
+            row_line(
+                label.to_string(),
+                format!("{folder}{EDIT_HINT}"),
+                rows.width,
+                Style::new(),
+                Style::new().fg(ACCENT),
+            )
+        })
+        .collect();
+    list::draw_lines(f, rows, sel, lines, theme);
     match editing {
         Some(fd) => {
-            let (l, col) = field_line(fd, field.width);
+            let (l, col) = field_line(fd, field.width, theme);
             f.render_widget(Paragraph::new(l), field);
-            cursor = Some(Position::new(field.x + col, field.y));
+            Some(Position::new(field.x + col, field.y))
         }
-        None => f.render_widget(Paragraph::new(format!("kept in {}", tilde(&Config::path())).fg(DIM)), path),
+        None => {
+            f.render_widget(Paragraph::new(format!("kept in {} · saved at once", tilde(kept)).fg(DIM)), path);
+            None
+        }
     }
-    let msg = error.clone().unwrap_or_else(|| match editing {
-        Some(_) => "type or drop a folder · Enter set · Esc back".into(),
-        None => "↑↓ choose · Enter change · Esc close · saved at once".into(),
-    });
-    f.render_widget(Paragraph::new(msg.fg(if error.is_some() { ERROR } else { DIM })), help);
-    cursor
 }

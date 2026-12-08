@@ -792,7 +792,7 @@ checksum = "5d99f8c9a7727884afe522e9bd5edbfc91a3312b36a77b5fb8926e4c31a41801"
 
 [[package]]
 name = "transcribe"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "libc",
@@ -807,8 +807,8 @@ dependencies = [
 
 [[package]]
 name = "tui-story"
-version = "0.1.1"
-source = "git+https://github.com/mariusrud/tui-story?tag=v0.1.1#82c638bc106b79160428952db0f08049c3f13a7e"
+version = "0.1.2"
+source = "git+https://github.com/mariusrud/tui-story?tag=v0.1.2#95496ece2f1eab8d93b53c0d234803f4c03064f6"
 dependencies = [
  "libc",
  "ratatui",

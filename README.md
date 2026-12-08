@@ -50,3 +50,4 @@ Needs `ffmpeg`, `parakeet-mlx` and `nemo-speech` on PATH, with the models alread
 Hugging Face cache. Settings live in `~/.config/transcribe/config.toml` (press `,` in the app).
 
 Install: `cargo install --path . --root ~/.local && ln -sf transcribe ~/.local/bin/ts`
+(from a checkout), or `cargo install --git https://github.com/mariusrud/transcribe-cli`.

@@ -1,6 +1,6 @@
 [package]
 name = "transcribe"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 description = "Local meeting transcription TUI: Parakeet (words) + Nemotron (speakers)"
 
@@ -13,7 +13,7 @@ path = "src/main.rs"
 # Named by its GitHub tag so a clone builds anywhere; on the author's Mac, ~/.cargo/config.toml patches it to the
 # local checkout. A new tui-story tag is picked up by bumping `tag` here. Commit Cargo.lock with tui-story's
 # `source = "git+…"` line; the patch drops it locally, and that drop is never committed.
-tui-story = { git = "https://github.com/mariusrud/tui-story", tag = "v0.1.2" }
+tui-story = { git = "https://github.com/mariusrud/tui-story", tag = "v0.1.3" }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -23,7 +23,7 @@ libc = "0.2"
 tungstenite = "0.24"
 
 [dev-dependencies]
-tui-story = { git = "https://github.com/mariusrud/tui-story", tag = "v0.1.2", features = ["testing"] }
+tui-story = { git = "https://github.com/mariusrud/tui-story", tag = "v0.1.3", features = ["testing"] }
 tempfile = "3"
 
 [profile.release]

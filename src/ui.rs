@@ -76,13 +76,7 @@ fn truncate(s: &str, w: usize) -> String {
 fn field_line(f: &Field, width: u16, theme: &Theme) -> (Line<'static>, u16) {
     let v = f.view((width as usize).saturating_sub(PROMPT.width() + 1));
     let mut spans = vec![Span::styled(PROMPT, Style::new().fg(ACCENT))];
-    let mut col = 0;
-    for c in v.text.chars() {
-        let w = c.to_string().width();
-        let on = v.selected.as_ref().is_some_and(|s| s.contains(&col));
-        spans.push(Span::styled(c.to_string(), if on { theme.selected } else { theme.text }));
-        col += w;
-    }
+    spans.extend(tui_story::draw::field_spans(&v, theme.text, theme));
     (Line::from(spans), (PROMPT.width() + v.cursor) as u16)
 }
 

@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 
 use tui_story::ratatui::Frame;
-use tui_story::testing::{Driven, Harness, KeyCode, Scratch, alt, ch, ctrl, key, shift, typed};
+use tui_story::testing::{Color, Driven, Harness, KeyCode, Scratch, alt, ch, cmd, ctrl, key, shift, typed};
 
 use super::*;
 use crate::pipeline::Turn;
@@ -51,6 +51,10 @@ impl Fixture {
     }
     fn screen(&mut self) -> String {
         self.h.screen().text()
+    }
+    /// The background of the cell where `needle` first shows.
+    fn screen_bg(&mut self, needle: &str) -> Option<Color> {
+        self.h.screen().bg_of(needle)
     }
     fn status(&self) -> String {
         self.h.app.status.text().unwrap_or_default().to_string()
@@ -425,4 +429,34 @@ fn help_lists_every_key_and_the_key_bar_hides() {
     assert!(fx.h.app.overlay.is_none());
     fx.h.keys([ch('b')]);
     assert!(!fx.screen().contains("? keys"));
+}
+
+#[test]
+fn cmd_c_copies_a_fields_selection_and_the_selection_shows() {
+    let mut fx = fixture();
+    fx.h.keys([ch('n')]);
+    assert_eq!(fx.screen_bg("Recording-0003"), Some(Color::DarkGray), "the offered name shows selected");
+    fx.h.keys([cmd(KeyCode::Char('c'))]);
+    assert_eq!(copied().last().unwrap(), "Recording-0003");
+    let Some(Overlay::NewRecording { name }) = &fx.h.app.overlay else { panic!("closed") };
+    assert_eq!(name.as_str(), "Recording-0003", "copying leaves the field as it was");
+}
+
+#[test]
+fn cmd_x_cuts_from_the_path_field_onto_the_pasteboard() {
+    let mut fx = fixture();
+    fx.h.keys([ch('3')]).keys(typed("talk.m4a")).keys([cmd(KeyCode::Char('a')), cmd(KeyCode::Char('x'))]);
+    assert_eq!(copied().last().unwrap(), "talk.m4a");
+    assert!(fx.h.app.input.is_empty());
+}
+
+#[test]
+fn cmd_c_copies_from_the_rename_prompt_and_a_folder_being_edited() {
+    let mut fx = fixture();
+    fx.h.keys([ch('r'), cmd(KeyCode::Char('c'))]);
+    assert_eq!(copied().last().unwrap(), "Recording-0002");
+    assert!(matches!(fx.h.app.overlay, Some(Overlay::Rename { .. })), "still renaming");
+    fx.h.keys([key(KeyCode::Esc), ch(','), key(KeyCode::Enter), cmd(KeyCode::Char('c'))]);
+    assert_eq!(copied().last().unwrap(), &fx.root.join("Saved").display().to_string());
+    assert!(fx.h.app.typing(), "still editing");
 }

@@ -446,6 +446,9 @@ impl App {
             KeyCode::Char(',') if plain && self.input.is_empty() => self.open_settings(),
             _ => {
                 self.input.key(k);
+                if let Some(text) = self.input.take_copied() {
+                    self.copy(&text, "selection");
+                }
             }
         }
     }
@@ -615,6 +618,13 @@ impl App {
         }
     }
 
+    /// Cmd-C or Cmd-X in a field: what it copied goes on the pasteboard.
+    fn copy_from(&mut self, field: &mut Field) {
+        if let Some(text) = field.take_copied() {
+            self.copy(&text, "selection");
+        }
+    }
+
     fn copy(&mut self, text: &str, what: &str) {
         match (self.pasteboard)(text) {
             Ok(()) => self.status.info(format!("copied the {what}")),
@@ -689,7 +699,10 @@ impl App {
                 }
             },
             Overlay::Save(mut prompt) => match prompt.key(ACTIONS, k) {
-                PromptKey::Stay => Some(Overlay::Save(prompt)),
+                PromptKey::Stay => {
+                    self.copy_from(&mut prompt.field);
+                    Some(Overlay::Save(prompt))
+                }
                 PromptKey::Cancel => None,
                 PromptKey::Quit => return self.quit_now(),
                 PromptKey::Submit => match self.save(prompt.field.as_str()) {
@@ -704,7 +717,10 @@ impl App {
                 },
             },
             Overlay::Rename { path, mut prompt } => match prompt.key(ACTIONS, k) {
-                PromptKey::Stay => Some(Overlay::Rename { path, prompt }),
+                PromptKey::Stay => {
+                    self.copy_from(&mut prompt.field);
+                    Some(Overlay::Rename { path, prompt })
+                }
                 PromptKey::Cancel => None,
                 PromptKey::Quit => return self.quit_now(),
                 PromptKey::Submit => match paths::rename_recording(&path, prompt.field.as_str()) {
@@ -759,6 +775,7 @@ impl App {
         }
         if k.code != KeyCode::Enter {
             f.key(k);
+            self.copy_from(&mut f);
             return self.overlay = Some(Overlay::Settings { list, editing: Some(f) });
         }
         let dir = f.paths().into_iter().next().unwrap_or_default();
@@ -806,6 +823,7 @@ impl App {
             }
             _ => {
                 name.key(k);
+                self.copy_from(&mut name);
             }
         }
         self.overlay = Some(Overlay::NewRecording { name });

@@ -1,6 +1,6 @@
 [package]
 name = "transcribe"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Local meeting transcription TUI: Parakeet (words) + Nemotron (speakers)"
 
@@ -9,8 +9,12 @@ name = "transcribe"
 path = "src/main.rs"
 
 [dependencies]
+# The shared toolkit, and through it the one ratatui and crossterm (ADR 2026-12-07_tui-story-shared-crate).
+# Named by its GitHub tag so a clone builds anywhere; on the author's Mac, ~/.cargo/config.toml patches it to the
+# local checkout. A new tui-story tag is picked up by bumping `tag` here. Commit Cargo.lock with tui-story's
+# `source = "git+…"` line; the patch drops it locally, and that drop is never committed.
+tui-story = { git = "https://github.com/mariusrud/tui-story", tag = "v0.1.1" }
 anyhow = "1"
-ratatui = { version = "0.29", features = ["unstable-rendered-line-info"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
@@ -19,6 +23,7 @@ libc = "0.2"
 tungstenite = "0.24"
 
 [dev-dependencies]
+tui-story = { git = "https://github.com/mariusrud/tui-story", tag = "v0.1.1", features = ["testing"] }
 tempfile = "3"
 
 [profile.release]

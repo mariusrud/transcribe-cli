@@ -61,7 +61,12 @@ pub fn dir() -> PathBuf {
 }
 
 pub fn load(limit: usize, folder: &Path) -> Listing {
-    let (mut items, voice_memos) = voice_memos(limit);
+    load_from(limit, &dir(), folder)
+}
+
+/// [`load`] with the Voice Memos folder given (the app's tests point it at a scratch folder).
+pub fn load_from(limit: usize, memos_dir: &Path, folder: &Path) -> Listing {
+    let (mut items, voice_memos) = voice_memos(limit, memos_dir);
     let mut recs = folder_recordings(folder);
     recs.sort_by_key(|m| std::cmp::Reverse(m.date));
     recs.truncate(limit);
@@ -70,9 +75,8 @@ pub fn load(limit: usize, folder: &Path) -> Listing {
     Listing { items, voice_memos }
 }
 
-fn voice_memos(limit: usize) -> (Vec<Memo>, VoiceMemos) {
-    let dir = dir();
-    let entries = match std::fs::read_dir(&dir) {
+fn voice_memos(limit: usize, dir: &Path) -> (Vec<Memo>, VoiceMemos) {
+    let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) if e.kind() == ErrorKind::PermissionDenied => return (vec![], VoiceMemos::Blocked),
         Err(_) => return (vec![], VoiceMemos::Missing),
@@ -82,7 +86,7 @@ fn voice_memos(limit: usize) -> (Vec<Memo>, VoiceMemos) {
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("m4a")))
         .collect();
-    let mut memos = from_db(&dir, limit).unwrap_or_else(|| from_files(files));
+    let mut memos = from_db(dir, limit).unwrap_or_else(|| from_files(files));
     memos.truncate(limit);
     (memos, VoiceMemos::Shown)
 }

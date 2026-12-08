@@ -54,9 +54,11 @@ impl Config {
         std::fs::read_to_string(Self::path()).ok().and_then(|s| toml::from_str(&s).ok()).unwrap_or_default()
     }
 
-    pub fn save(&self) -> anyhow::Result<()> {
-        std::fs::create_dir_all(config_dir())?;
-        std::fs::write(Self::path(), toml::to_string_pretty(self)?)?;
+    pub fn save_to(&self, path: &std::path::Path) -> anyhow::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(path, toml::to_string_pretty(self)?)?;
         Ok(())
     }
 

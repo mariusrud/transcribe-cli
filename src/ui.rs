@@ -297,7 +297,8 @@ fn meter(f: &mut Frame, label: String, db: Option<f64>, silent_for: u64, rows: [
         LineGauge::default()
             .ratio(ratio)
             .label("")
-            .line_set(symbols::line::THICK)
+            .filled_symbol(symbols::line::THICK.horizontal)
+            .unfilled_symbol(symbols::line::THICK.horizontal)
             .filled_style(Style::new().fg(if silent_for >= 5 { ERROR } else { DONE }))
             .unfilled_style(Style::new().fg(DIM)),
         rows[1],
@@ -417,7 +418,8 @@ fn stage_rows(f: &mut Frame, label: &str, s: &Stage, area: Rect) {
         LineGauge::default()
             .ratio(ratio)
             .label("")
-            .line_set(symbols::line::THICK)
+            .filled_symbol(symbols::line::THICK.horizontal)
+            .unfilled_symbol(symbols::line::THICK.horizontal)
             .filled_style(Style::new().fg(colour))
             .unfilled_style(Style::new().fg(DIM)),
         bar,

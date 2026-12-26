@@ -58,6 +58,10 @@ fn main() -> Result<()> {
         println!("{HELP}");
         return Ok(());
     }
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("transcribe {}{}", env!("CARGO_PKG_VERSION"), env!("COMMIT"));
+        return Ok(());
+    }
     if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
         bail!("transcribe needs a terminal");
     }

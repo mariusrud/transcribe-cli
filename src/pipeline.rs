@@ -373,7 +373,7 @@ fn energy_windows(bytes: &[u8], frames: usize) -> Vec<(f64, f64)> {
         .chunks(frames * 4)
         .map(|w| {
             let (mut l, mut r, mut n) = (0.0f64, 0.0f64, 0.0f64);
-            for f in w.chunks_exact(4) {
+            for f in w.as_chunks::<4>().0 {
                 let a = i16::from_le_bytes([f[0], f[1]]) as f64 / 32768.0;
                 let b = i16::from_le_bytes([f[2], f[3]]) as f64 / 32768.0;
                 l += a * a;

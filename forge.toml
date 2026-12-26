@@ -1,0 +1,39 @@
+# Facts about this repo. Forge's rules are the same for every repo: `forge rules`.
+version = "0.1.0"
+test_files = [
+  # kit rust: confirm it
+  "tests/**/*.rs",
+]
+flow = "three-stage"
+lands_on = "integration/*"
+
+[commands]
+test = [
+  # kit rust: confirm it
+  "cargo test",
+]
+lint = [
+  # kit rust: confirm it
+  "cargo fmt --check",
+  # kit rust: confirm it
+  "cargo clippy --all-targets -- -D warnings",
+]
+
+# kit local: confirm it
+[ships."transcribe"]
+kind = "local"
+build = "cargo build --release --locked"
+programs = ["target/release/transcribe"]
+folder = "~/.local/bin"
+
+# What each kit wrote here, so that `forge setup --without <kit>` takes back what nobody changed.
+[kits]
+local = [
+  "forge.toml ships.transcribe 6fb13ce30b57",
+]
+rust = [
+  "forge.toml commands.lint e0bca4105222",
+  "forge.toml commands.lint cb5c39486145",
+  "forge.toml commands.test f71eed9d4866",
+  "forge.toml test_files 045a53e829fa",
+]
